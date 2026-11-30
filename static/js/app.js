@@ -16,9 +16,23 @@ let setupRequired = false;
 
 const ORIGINAL_FETCH = window.fetch.bind(window);
 window.fetch = async function authAwareFetch(input, init) {
-    const response = await ORIGINAL_FETCH(input, init);
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    // La pantalla de carga (boot-screen.js) observa las peticiones reales del
+    // arranque: nada de esto cambia lo que recibe quien llama a fetch.
+    const boot = window.NopalBoot && window.NopalBoot.wants(url) ? window.NopalBoot : null;
+    if (boot) {
+        await boot.gate(url);   // espera su turno en la secuencia de arranque
+        boot.begin(url);
+    }
+    let response;
+    try {
+        response = await ORIGINAL_FETCH(input, init);
+    } catch (error) {
+        if (boot) boot.fail(url);
+        throw error;
+    }
+    if (boot) boot.observe(url, response);
     if (response.status === 401) {
-        const url = typeof input === 'string' ? input : (input && input.url) || '';
         if (url.startsWith('/api/') && !url.startsWith('/api/auth/')) {
             if (setupRequired) {
                 showSetupOverlay();
@@ -56,6 +70,7 @@ function updateTopbarUser(user) {
     if (nameEl) nameEl.textContent = user.username;
     if (avatarEl) avatarEl.textContent = (user.username || '?').slice(0, 1);
     if (roleEl) roleEl.textContent = user.role === 'admin' ? t('roleAdmin') : t('roleOperator');
+    updateSettingsSessionCard(user);
 
     // La galería de plugins es una acción administrativa (instalar/desinstalar
     // afecta a todo el equipo) — un operador no debe ni verla ni poder entrar.
@@ -96,7 +111,7 @@ function updateTopbarUser(user) {
 // 'logs' (el visor "Logs del sistema") NO va aquí — leer logs sí es de
 // operador (READ_LOGS); solo la configuración de niveles ('logsConfig') es
 // de admin.
-const ADMIN_ONLY_SETTINGS_MODULES = ['ai', 'users', 'tunascreen', 'logsConfig', 'updates', 'devices', 'accessories', 'backup'];
+const ADMIN_ONLY_SETTINGS_MODULES = ['ai', 'aiBehavior', 'aiAdvanced', 'users', 'tunascreen', 'logsConfig', 'updates', 'devices', 'accessories', 'backup'];
 
 // ¿El usuario actual puede ver esta ficha de Configuración? Mientras no se
 // conozca el usuario se asume que no (nunca hay un parpadeo de fichas
@@ -117,11 +132,11 @@ function applySettingsModulesRoleVisibility(user = currentAuthUser) {
         const card = document.querySelector(`[data-settings-module="${key}"]`);
         if (card) card.hidden = !isSettingsModuleAllowedForRole(key, user);
     });
-    // settingsModulesPageScope es un const declarado más abajo; si esto
-    // corriera antes de que exista (zona muerta temporal), el apply()
-    // inicial del scope ya consulta isSettingsModuleAllowedForRole.
+    // renderSettingsTabs usa constantes declaradas más abajo; si esto corriera
+    // antes de que existan (zona muerta temporal), el render inicial de las
+    // pestañas ya consulta isSettingsModuleAllowedForRole.
     try {
-        settingsModulesPageScope.apply();
+        renderSettingsTabs();
     } catch (error) {
         if (!(error instanceof ReferenceError)) throw error;
     }
@@ -421,8 +436,14 @@ async function loadTopbarNotifications() {
 checkAuth().then(user => {
     updateTopbarLangLabel();
     if (user) {
+        // Con sesión se muestra la pantalla de carga (las peticiones iniciales
+        // ya salieron: esta las lee conforme responden). Sin sesión se descarta
+        // para no tapar el login.
+        window.NopalBoot?.start(user);
         loadTopbarNotifications();
         loadInstalledPluginModules();
+    } else {
+        window.NopalBoot?.cancel();
     }
 });
 setInterval(() => { if (currentAuthUser) loadTopbarNotifications(); }, 10000);
@@ -655,25 +676,41 @@ function renderSidebarOrderList() {
     if (!container || !navList) return;
 
     const order = getSidebarOrder();
-    container.innerHTML = order.map(sectionId => {
+    // Mosaico por grupos: cada categoría del menú (Dispositivos, Biblioteca…)
+    // es un bloque con su título y sus accesos; los bloques se reparten en
+    // columnas para que la lista no se alargue.
+    const groups = [];
+    order.forEach(sectionId => {
         const btn = navList.querySelector(`.nav-item[data-section="${sectionId}"]`);
-        if (!btn) return '';
+        if (!btn) return;
         const groupContainer = btn.closest('.nav-category-items');
-        const groupSections = groupContainer
-            ? Array.from(groupContainer.querySelectorAll(':scope > .nav-item[data-section]')).map(item => item.dataset.section)
-            : [sectionId];
-        const index = groupSections.indexOf(sectionId);
-        const iconEl = btn.querySelector('svg');
-        const icon = iconEl ? iconEl.outerHTML : '';
-        const labelEl = btn.querySelector('span[data-i18n]');
-        const label = labelEl ? labelEl.textContent : sectionId;
-        const options = groupSections.map((_, i) => `<option value="${i + 1}" ${i === index ? 'selected' : ''}>${i + 1}</option>`).join('');
-        return `
+        const last = groups[groups.length - 1];
+        if (groupContainer && last && last.container === groupContainer) { last.ids.push(sectionId); return; }
+        if (!groupContainer && last && !last.container) { last.ids.push(sectionId); return; }
+        const headerEl = groupContainer ? btn.closest('.nav-category')?.querySelector('.nav-category-header span') : null;
+        groups.push({ container: groupContainer, title: headerEl ? headerEl.textContent.trim() : '', ids: [sectionId] });
+    });
+    container.innerHTML = groups.map(group => {
+        const rows = group.ids.map(sectionId => {
+            const btn = navList.querySelector(`.nav-item[data-section="${sectionId}"]`);
+            const groupSections = group.container
+                ? Array.from(group.container.querySelectorAll(':scope > .nav-item[data-section]')).map(item => item.dataset.section)
+                : [sectionId];
+            const index = groupSections.indexOf(sectionId);
+            const iconEl = btn.querySelector('svg');
+            const icon = iconEl ? iconEl.outerHTML : '';
+            const labelEl = btn.querySelector('span[data-i18n]');
+            const label = labelEl ? labelEl.textContent : sectionId;
+            const options = groupSections.map((_, i) => `<option value="${i + 1}" ${i === index ? 'selected' : ''}>${i + 1}</option>`).join('');
+            // Un acceso suelto no tiene con quién reordenarse: sin selector.
+            const picker = groupSections.length > 1 ? `<select class="sidebar-order-select" data-section="${sectionId}">${options}</select>` : '';
+            return `
             <div class="sidebar-order-row">
                 <span class="sidebar-order-row-label">${icon}<span>${escapeHtml(label)}</span></span>
-                <select class="sidebar-order-select" data-section="${sectionId}">${options}</select>
-            </div>
-        `;
+                ${picker}
+            </div>`;
+        }).join('');
+        return `<section class="sidebar-order-group">${group.title ? `<h4 class="sidebar-order-group-title">${escapeHtml(group.title)}</h4>` : ''}${rows}</section>`;
     }).join('');
 
     container.querySelectorAll('.sidebar-order-select').forEach(select => {
@@ -1347,7 +1384,12 @@ function loadRealGcodeThumbnail(container, relPath, section, fallbackFileUrl) {
     img.onerror = () => {
         if (fallbackFileUrl) renderGcodeThumbnail(container, fallbackFileUrl);
     };
-    img.src = `/api/models/thumbnail?path=${encodeURIComponent(relPath)}&section=${encodeURIComponent(section)}`;
+    // La biblioteca G-code (láser/CNC) usa el render compartido que el
+    // servidor genera al importar el archivo (mismo aspecto del Editor G-Code);
+    // las miniaturas incrustadas por el slicer solo aplican a modelos 3D.
+    img.src = section === 'gcode'
+        ? `/api/gcode/thumbnail?path=${encodeURIComponent(relPath)}`
+        : `/api/models/thumbnail?path=${encodeURIComponent(relPath)}&section=${encodeURIComponent(section)}`;
     container.appendChild(img);
 }
 
@@ -1521,9 +1563,118 @@ async function renderStandardModelPreview(container, fileUrl) {
     }
 }
 
+// ── Biblioteca de Impresión 3D: miniaturas estáticas y visor interactivo ──
+// Las tarjetas del mosaico muestran una instantánea fija de la forma real del
+// archivo (G-code, STL, 3MF u OBJ); el panel derecho abre el mismo archivo en
+// un visor que se gira con el mouse. Ambos usan NopalJobViewer.
+const MODEL_THUMB_MAX_BYTES = 80 * 1024 * 1024;   // más grande que esto tarda demasiado en leerse
+let libraryPreviewViewer = null;
+
+function libraryModelExt(model) {
+    return String(model?.extension || (model?.name || '').split('.').pop() || '').replace('.', '').toLowerCase();
+}
+
+function loadModelCardThumbs(container, files) {
+    if (!window.NopalJobViewer || !container) return;
+    // Los livianos primero: un archivo grande no retrasa a los demás.
+    [...files].sort((a, b) => (a.size || 0) - (b.size || 0)).forEach(model => {
+        const slot = [...container.querySelectorAll('.model-thumb')].find(el => el.dataset.thumbFor === model.id);
+        if (!slot) return;
+        slot.dataset.ext = libraryModelExt(model).toUpperCase();
+        if (!model.file_url || (model.size || 0) > MODEL_THUMB_MAX_BYTES) { slot.classList.add('is-empty'); return; }
+        window.NopalJobViewer.snapshot(model.file_url, libraryModelExt(model), 320)
+            .then(dataUrl => { if (slot.isConnected) { slot.querySelector('img')?.remove(); slot.insertAdjacentHTML('afterbegin', `<img alt="" src="${dataUrl}">`); slot.classList.add('has-image'); } })
+            .catch(() => { if (slot.isConnected) slot.classList.add('is-empty'); });
+    });
+}
+
+// Distintivo de origen en cada archivo: todos viven en la biblioteca de NOPAL
+// (icono verde) y, si además están en la carpeta de una impresora Klipper
+// (Moonraker/Mainsail), se suma el icono azul con el nombre de la máquina.
+const ORIGIN_ICON_NOPAL = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 9v6M9 12h6"/></svg>';
+const ORIGIN_ICON_MOONRAKER = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>';
+let printersFileIndexCache = { at: 0, files: null };
+
+async function getPrintersFileIndex() {
+    if (printersFileIndexCache.files && Date.now() - printersFileIndexCache.at < 20000) return printersFileIndexCache.files;
+    try {
+        const response = await fetch('/api/printers/files-index');
+        if (!response.ok) throw new Error('sin índice');
+        const data = await response.json();
+        printersFileIndexCache = { at: Date.now(), files: data.files || {} };
+    } catch (_) {
+        // Servidor sin esa ruta o sin impresoras: solo se marca NOPAL.
+        printersFileIndexCache = { at: Date.now(), files: {} };
+    }
+    return printersFileIndexCache.files;
+}
+
+async function applyModelOrigins(container, files) {
+    if (!container) return;
+    const index = await getPrintersFileIndex();
+    files.forEach(model => {
+        const printers = index[model.name] || [];
+        const html = `<span class="model-origin model-origin-nopal" title="${escapeHtml(t('originNopal'))}">${ORIGIN_ICON_NOPAL}</span>`
+            + (printers.length ? `<span class="model-origin model-origin-moonraker" title="${escapeHtml(t('originMoonraker'))}: ${escapeHtml(printers.join(', '))}">${ORIGIN_ICON_MOONRAKER}</span>` : '');
+        container.querySelectorAll('.model-origins').forEach(el => { if (el.dataset.originsFor === model.id) el.innerHTML = html; });
+    });
+}
+
+function destroyLibraryPreviewViewer() {
+    if (libraryPreviewViewer) { libraryPreviewViewer.destroy(); libraryPreviewViewer = null; }
+}
+
+// Devuelve true si montó el visor (el llamador no debe usar el viejo).
+function renderLibraryInteractivePreview(container, model) {
+    destroyLibraryPreviewViewer();
+    if (!window.NopalJobViewer || !model?.file_url) return false;
+    const ext = libraryModelExt(model);
+    const isGcode = GCODE_FILE_EXTENSIONS.some(g => g.replace('.', '') === ext);
+    if (!isGcode && !['stl', '3mf', 'obj'].includes(ext)) return false;
+    container.innerHTML = '';
+    container.style.backgroundImage = 'none';
+    container.classList.remove('gcode-mode');
+    container.classList.add('library-viewer-mode');
+    const host = document.createElement('div');
+    host.className = 'library-viewer-host';
+    container.appendChild(host);
+    const msg = document.createElement('div');
+    msg.className = 'jp-viewer-msg';
+    msg.textContent = t('jpLoading');
+    container.appendChild(msg);
+    const bar = document.createElement('div');
+    bar.className = 'jp-viewer-bar';
+    bar.innerHTML = `<span class="jp-viewer-hint">${escapeHtml(t('jpViewHint'))}</span><button type="button" class="jp-viewer-reset">${escapeHtml(t('jpViewReset'))}</button>`;
+    container.appendChild(bar);
+    let viewer = null;
+    try {
+        viewer = window.NopalJobViewer.create(host, {
+            progress: 100,
+            label: model.name,
+            onProgress: fraction => { if (!msg.hidden) msg.textContent = `${t('jpLoading')} ${Math.round(fraction * 100)}%`; },
+        });
+    } catch (error) { console.error(error); }
+    if (!viewer) { container.classList.remove('library-viewer-mode'); return false; }
+    libraryPreviewViewer = viewer;
+    bar.querySelector('button').addEventListener('click', () => viewer.resetView());
+    (async () => {
+        try {
+            const result = isGcode ? await viewer.load(model.file_url) : await viewer.loadModel(model.file_url, ext);
+            if (result === 'ok') msg.hidden = true;
+            else if (result === 'empty') msg.textContent = t('jpNoPath');
+        } catch (error) {
+            console.error(error);
+            if (libraryPreviewViewer === viewer) msg.textContent = t('jpNoPreview');
+        }
+    })();
+    return true;
+}
+
 function renderSelectedPreview(model) {
     const previewImage = document.getElementById('preview-image');
     if (!previewImage) return;
+    if (renderLibraryInteractivePreview(previewImage, model)) return;
+    previewImage.classList.remove('library-viewer-mode');
     previewImage.innerHTML = '';
 
     const fileUrl = model.file_url;
@@ -2760,7 +2911,7 @@ let currentGcodeData = { folders: [], files: [] };
 const gcodeTreeCache = {};
 const modelsTreeCache = {};
 let gcodeSearchQuery = '';
-let gcodeSortMode = localStorage.getItem('nopalGcodeSort') || 'name-asc';
+let gcodeSortMode = localStorage.getItem('nopalGcodeSort') || 'date-desc';
 let gcodeFilterMode = 'all';
 let gcodeTagFilter = '';
 let gcodeViewMode = localStorage.getItem('nopalGcodeView') || 'list';
@@ -3228,6 +3379,37 @@ function renderGcodePagination(totalItems, totalPages) {
     });
 }
 
+// Menú ••• de un archivo G-code. Las acciones usan los botones del panel de
+// vista previa (ya cableados a "el archivo previsualizado"), así que solo
+// hay una implementación de renombrar/mover.
+function openGcodeRowMenu(anchor) {
+    document.querySelectorAll('.gcode-row-menu-pop').forEach(el => el.remove());
+    const menu = document.createElement('div');
+    menu.className = 'gcode-row-menu-pop';
+    menu.setAttribute('role', 'menu');
+    [['gcode-rename-btn', t('rename')], ['gcode-move-btn', t('moveFile')]].forEach(([id, label]) => {
+        const target = document.getElementById(id);
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitem');
+        item.textContent = label;
+        item.disabled = !target || target.disabled;
+        item.title = item.disabled && target ? target.title : '';
+        item.addEventListener('click', () => { menu.remove(); target?.click(); });
+        menu.appendChild(item);
+    });
+    document.body.appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    menu.style.top = `${window.scrollY + rect.bottom + 4}px`;
+    menu.style.left = `${Math.max(8, window.scrollX + rect.right - menu.offsetWidth)}px`;
+    const close = event => {
+        if (menu.contains(event.target)) return;
+        menu.remove();
+        document.removeEventListener('click', close, true);
+    };
+    setTimeout(() => document.addEventListener('click', close, true), 0);
+}
+
 function renderGcodeTable(filterQuery = gcodeSearchQuery) {
     const gcodeTable = document.getElementById('gcode-table');
     if (!gcodeTable) return;
@@ -3276,7 +3458,9 @@ function renderGcodeTable(filterQuery = gcodeSearchQuery) {
                 <td><span class="tag-pill">${escapeHtml(model.material || 'MDF')}</span></td>
                 <td>${formatSize(model.size)}</td><td>${formatDate(model.modified)}</td>
                 <td class="gcode-dimensions">${cachedDimensions !== undefined ? formatGcodeDimensions(cachedDimensions) : '…'}</td>
-                <td><span class="gcode-status-ok" title="${t('libraryAvailable')}">✓</span></td>
+                <td>${gcodeViewMode === 'grid'
+                    ? `<button type="button" class="gcode-select-toggle${getBulkSelection('gcode').has(model.id) ? ' is-selected' : ''}" data-select-toggle aria-pressed="${getBulkSelection('gcode').has(model.id)}" title="${t('selectFile')}">✓</button>`
+                    : `<span class="gcode-status-ok" title="${t('libraryAvailable')}">✓</span>`}</td>
                 <td><button type="button" class="gcode-row-menu" data-row-menu title="${t('libraryActions')}">•••</button></td>
             </tr>`;
     }).join('');
@@ -3294,7 +3478,22 @@ function renderGcodeTable(filterQuery = gcodeSearchQuery) {
         row.querySelector('[data-row-menu]')?.addEventListener('click', event => {
             event.stopPropagation();
             const model = currentGcodeData.files.find(entry => entry.id === row.dataset.modelId);
-            if (model) selectGcodePreview(model);
+            if (!model) return;
+            selectGcodePreview(model, false);
+            openGcodeRowMenu(event.currentTarget);
+        });
+        // El círculo ✓ del mosaico marca/desmarca el archivo: reutiliza la
+        // casilla (oculta) para que la selección múltiple y su barra sigan
+        // funcionando igual que en la lista.
+        row.querySelector('[data-select-toggle]')?.addEventListener('click', event => {
+            event.stopPropagation();
+            const toggle = event.currentTarget;
+            const checkbox = row.querySelector('.row-select-checkbox');
+            if (!checkbox) return;
+            checkbox.checked = !checkbox.checked;
+            checkbox.dispatchEvent(new Event('change'));
+            toggle.classList.toggle('is-selected', checkbox.checked);
+            toggle.setAttribute('aria-pressed', String(checkbox.checked));
         });
         // Un raster de imagen grande puede tardar varios segundos en
         // generarse la primera vez (ver thumbnail_service) -- si esa
@@ -3356,6 +3555,17 @@ async function selectGcodePreview(model, rerender = true) {
         document.querySelectorAll('.gcode-preview-ruler-x i').forEach((label, index) => { label.textContent = Math.round(xValues[index] || 0); });
         document.querySelectorAll('.gcode-preview-ruler-y i').forEach((label, index) => { label.textContent = Math.round(yValues[index] || 0); });
     });
+    const previewFrame = document.querySelector('.gcode-preview-coordinate-frame');
+    if (previewFrame) {
+        const requestedPath = stripSectionPrefix(model.id, 'gcode');
+        fetch(`/api/gcode/render-meta?path=${encodeURIComponent(requestedPath)}`)
+            .then(response => (response.ok ? response.json() : null))
+            .then(meta => {
+                if (!meta || !meta.width_px || selectedGcodeId !== model.id) return;
+                previewFrame.style.setProperty('--render-ratio', String(meta.width_px / meta.height_px));
+            })
+            .catch(() => {});
+    }
     if (gcodePreviewScene) {
         gcodePreviewScene.innerHTML = '';
         const img = document.createElement('img');
@@ -3748,29 +3958,372 @@ function activePrintCardHtml(printer) {
 }
 
 function renderPrintQueue() {
-    if (!printQueue) return;
+    // La ficha ya no flota en el dashboard: los trabajos viven en la lista
+    // lateral (renderJobsRail) y el detalle en un popup. Aquí solo se
+    // refresca ese popup con los datos nuevos de las impresoras.
+    if (printQueue) printQueue.innerHTML = '';
+    refreshJobPopup();
+}
 
-    const activeJobs = (allPrinters || []).filter(printer => {
-        const jobState = printer.job?.state;
-        return jobState === 'printing' || jobState === 'paused';
+// ── Lista lateral de trabajos activos (cualquier tipo de máquina) ──
+let railJobs = [];
+let openJobPopupKey = null;
+
+function railJobKey(job) {
+    return `${job.device_type || job.machine_type}:${job.device_id ?? job.name}`;
+}
+
+function railJobSupportsControls(job) {
+    return ['marlin', 'laser', 'cnc'].includes(job.device_type);
+}
+
+function renderJobsRail(jobs) {
+    railJobs = Array.isArray(jobs) ? jobs : [];
+    const rail = document.getElementById('jobs-rail');
+    const list = document.getElementById('jobs-rail-list');
+    if (!rail || !list) return;
+    rail.hidden = !railJobs.length;
+    document.body.classList.toggle('has-jobs-rail', railJobs.length > 0);
+    const count = document.getElementById('jobs-rail-count');
+    if (count) count.textContent = String(railJobs.length);
+    list.innerHTML = railJobs.map(job => {
+        const progress = Math.max(0, Math.min(100, Math.round(job.progress || 0)));
+        const remaining = formatTimeRemaining(job.time_remaining_s);
+        const paused = job.state === 'paused';
+        return `
+            <button type="button" class="jobs-rail-item${paused ? ' is-paused' : ''}" data-job-key="${escapeHtml(railJobKey(job))}">
+                <span class="panel-job-icon panel-job-icon-${escapeHtml(job.machine_type || 'printer')}">${panelJobMachineIcon(job.machine_type)}</span>
+                <span class="jobs-rail-text">
+                    <strong>${escapeHtml(job.name || '—')}</strong>
+                    <small>${escapeHtml(job.filename || '—')}</small>
+                    <span class="jobs-rail-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}"><span style="width:${progress}%"></span></span>
+                </span>
+                <span class="jobs-rail-side">
+                    <strong>${progress}%</strong>
+                    <small>${paused ? escapeHtml(t('jobsRailPaused')) : (remaining ? escapeHtml(remaining) : '')}</small>
+                </span>
+            </button>`;
+    }).join('');
+    refreshJobPopup();
+}
+
+// La lista lateral termina justo encima del dock de abajo (Escenas / Acciones /
+// Matriz LED), esté abierto o contraído, y encima de la cortinilla de IA. Se
+// mide el borde superior real del dock en vez de adivinar una altura fija.
+(function initJobsRailDockSync() {
+    const stack = document.querySelector('.dashboard-fixed-stack');
+    if (!stack) return;
+    const sync = () => {
+        const top = stack.getBoundingClientRect().top;
+        const visible = stack.offsetParent !== null || getComputedStyle(stack).position === 'fixed';
+        const gap = visible && top > 0 ? Math.max(0, window.innerHeight - top) + 16 : 16;
+        document.documentElement.style.setProperty('--jobs-rail-bottom', `${Math.round(gap)}px`);
+    };
+    sync();
+    if (typeof ResizeObserver === 'function') new ResizeObserver(sync).observe(stack);
+    window.addEventListener('resize', sync);
+    // El dock se contrae con una transición: se sigue hasta que termina.
+    stack.addEventListener('transitionrun', () => {
+        const start = performance.now();
+        const follow = () => { sync(); if (performance.now() - start < 600) requestAnimationFrame(follow); };
+        follow();
     });
+    stack.addEventListener('transitionend', sync);
+    document.addEventListener('click', event => { if (event.target.closest('#dashboard-dock-toggle')) setTimeout(sync, 50); });
+})();
 
-    if (!activeJobs.length) {
-        printQueue.innerHTML = `<div class="empty-state-small">${t('noActivePrints')}</div>`;
-        return;
+document.getElementById('jobs-rail-list')?.addEventListener('click', event => {
+    const item = event.target.closest('.jobs-rail-item');
+    if (item) openJobPopup(item.dataset.jobKey);
+});
+
+function jobPopupEl() {
+    let el = document.getElementById('job-popup');
+    if (el) return el;
+    el = document.createElement('div');
+    el.id = 'job-popup';
+    el.hidden = true;
+    el.innerHTML = `
+        <div class="job-popup-backdrop" data-job-popup-close></div>
+        <div class="job-popup-dialog" role="dialog" aria-modal="true" aria-labelledby="job-popup-title">
+            <div id="job-popup-body"></div>
+        </div>`;
+    document.body.appendChild(el);
+    el.addEventListener('click', event => {
+        if (event.target.closest('[data-job-popup-close]')) { closeJobPopup(); return; }
+        const act = event.target.closest('[data-jp-action]');
+        if (act) runJobPopupAction(act.dataset.jpAction);
+    });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape' && !el.hidden) closeJobPopup(); });
+    return el;
+}
+
+let jobPopupViewer = null;      // visor 3D vivo (se destruye al cerrar o cambiar de trabajo)
+let jobPopupBuiltKey = null;    // trabajo para el que ya está armado el esqueleto
+
+function openJobPopup(key) {
+    openJobPopupKey = key;
+    jobPopupEl().hidden = false;
+    refreshJobPopup();
+}
+
+function closeJobPopup() {
+    openJobPopupKey = null;
+    jobPopupBuiltKey = null;
+    if (jobPopupViewer) { jobPopupViewer.destroy(); jobPopupViewer = null; }
+    const el = document.getElementById('job-popup');
+    if (el) { el.hidden = true; const body = el.querySelector('#job-popup-body'); if (body) body.innerHTML = ''; }
+}
+
+const JP_ICON_CLOSE = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+const JP_RING_RADIUS = 52;
+const JP_RING_LENGTH = 2 * Math.PI * JP_RING_RADIUS;
+
+// Esqueleto del popup. Se arma UNA vez por trabajo: los datos vivos se escriben
+// en los [data-jp] (updateJobPopup), así el visor 3D no se destruye en cada refresco.
+function jobPopupSkeletonHtml(job, isLaserLike) {
+    const progressBlock = `
+        <section class="jp-progress">
+            <h4 class="jp-section-title">${escapeHtml(t(isLaserLike ? 'jpProgressJob' : 'activePrintProgressHeader'))}</h4>
+            <div class="jp-progress-body">
+                <div class="jp-ring" role="img" aria-label="${escapeHtml(t('activePrintProgressHeader'))}">
+                    <svg viewBox="0 0 120 120" aria-hidden="true">
+                        <circle class="jp-ring-track" cx="60" cy="60" r="${JP_RING_RADIUS}" fill="none" stroke-width="10"/>
+                        <circle class="jp-ring-fill" data-jp="ring" cx="60" cy="60" r="${JP_RING_RADIUS}" fill="none" stroke-width="10" stroke-linecap="round" stroke-dasharray="${JP_RING_LENGTH}" stroke-dashoffset="${JP_RING_LENGTH}" transform="rotate(-90 60 60)"/>
+                    </svg>
+                    <span class="jp-ring-pct" data-jp="pct">0%</span>
+                </div>
+                <dl class="jp-stats">
+                    <div data-jp-row="elapsed"><dt>${escapeHtml(t('activePrintElapsed'))}</dt><dd data-jp="elapsed">—</dd></div>
+                    <div><dt>${escapeHtml(t('activePrintRemaining'))}</dt><dd data-jp="remaining">—</dd></div>
+                    <div data-jp-row="layers"><dt>${escapeHtml(t('activePrintLayers'))}</dt><dd data-jp="layers">—</dd></div>
+                    <div data-jp-row="speed"><dt>${escapeHtml(t('activePrintSpeed'))}</dt><dd data-jp="speed">—</dd></div>
+                </dl>
+            </div>
+            <div class="jp-bar" aria-hidden="true"><span data-jp="bar"></span></div>
+        </section>`;
+
+    const viewer = isLaserLike
+        ? `<div class="jp-viewer jp-viewer-2d">
+               <img class="jp-trace" data-jp="trace" alt="${escapeHtml(t('jpTraceAlt'))}" hidden>
+               <div class="jp-viewer-msg" data-jp="viewer-msg">${escapeHtml(t('jpLoading'))}</div>
+           </div>`
+        : `<div class="jp-viewer" data-jp="viewer">
+               <div class="jp-viewer-msg" data-jp="viewer-msg">${escapeHtml(t('jpLoading'))}</div>
+               <div class="jp-viewer-bar">
+                   <span class="jp-viewer-hint">${escapeHtml(t('jpViewHint'))}</span>
+                   <button type="button" class="jp-viewer-reset" data-jp-action="reset-view">${escapeHtml(t('jpViewReset'))}</button>
+               </div>
+           </div>`;
+
+    const temps = isLaserLike ? '' : `
+        <section class="jp-temps" data-jp="temps" hidden>
+            <h4 class="jp-section-title">${escapeHtml(t('jpTemps'))}</h4>
+            <dl class="jp-temp-list">
+                <div><dt>${escapeHtml(t('jpExtruder'))}</dt><dd><strong data-jp="t-ext">—</strong><span class="jp-chip jp-chip-hot" data-jp="t-ext-target"></span></dd></div>
+                <div><dt>${escapeHtml(t('jpBed'))}</dt><dd><strong data-jp="t-bed">—</strong><span class="jp-chip jp-chip-bed" data-jp="t-bed-target"></span></dd></div>
+            </dl>
+        </section>`;
+
+    return `
+        <header class="jp-head">
+            <span class="panel-job-icon panel-job-icon-${escapeHtml(job.machine_type || 'printer')} jp-head-icon">${panelJobMachineIcon(job.machine_type)}</span>
+            <div class="jp-head-text">
+                <h3 class="jp-title" id="job-popup-title">${escapeHtml(job.name || '—')}</h3>
+                <span class="jp-state" data-jp="state"></span>
+            </div>
+            <p class="jp-file" data-jp="file" title="${escapeHtml(job.filename || '')}">${escapeHtml(job.filename || '—')}</p>
+            <button type="button" class="jp-close" data-job-popup-close aria-label="${escapeHtml(t('jobPopupClose'))}">${JP_ICON_CLOSE}</button>
+        </header>
+        <div class="jp-grid">
+            ${viewer}
+            ${progressBlock}
+        </div>
+        <div class="jp-lower">
+            ${temps}
+            <section class="jp-controls" data-jp="controls">
+                <h4 class="jp-section-title">${escapeHtml(t('activePrintQuickControls'))}</h4>
+                <div class="jp-actions" data-jp="actions"></div>
+                <p class="jp-note" data-jp="note" hidden>${escapeHtml(t('jobPopupNoControls'))}</p>
+            </section>
+        </div>
+        <div class="jp-camera" data-jp="camera"></div>
+        <button type="button" class="jp-fullscreen" data-jp-action="fullscreen" data-jp="fullscreen" hidden>${escapeHtml(t('activePrintFullscreen'))}</button>`;
+}
+
+function jobPopupPrinterFor(job) {
+    return job.device_type === 'klipper' ? (allPrinters || []).find(p => p.name === job.device_id) || null : null;
+}
+
+function jobPopupSet(body, key, text) {
+    const node = body.querySelector(`[data-jp="${key}"]`);
+    if (node && node.textContent !== text) node.textContent = text;
+}
+
+// Respaldo para ubicar el archivo de un trabajo: 1) listado general de la
+// biblioteca (existe en cualquier versión del servidor); 2) la propia impresora
+// Klipper, que sí guarda el archivo que está imprimiendo.
+async function jobFileSourceFallback(job) {
+    const name = (job.filename || '').split('/').pop();
+    if (!name) return null;
+    try {
+        const response = await fetch('/api/models');
+        if (response.ok) {
+            const files = await response.json();
+            const hit = (files || []).find(f => f.name === name);
+            if (hit && hit.file_url) {
+                const rel = String(hit.id || '').replace(/^(models|gcode)\//, '');
+                return { section: String(hit.file_url).includes('/gcode/') ? 'gcode' : 'model', path: rel, url: hit.file_url };
+            }
+        }
+    } catch (_) { /* se prueba la impresora */ }
+    const printer = job.device_type === 'klipper' ? (allPrinters || []).find(p => p.name === job.device_id) : null;
+    if (printer && printer.job?.filename) {
+        return { section: null, path: null, url: `/api/printers/${printer.port}/job-file?filename=${encodeURIComponent(printer.job.filename)}`, fromPrinter: true };
+    }
+    return null;
+}
+
+function buildJobPopup(job, body) {
+    const isLaserLike = job.machine_type === 'laser' || job.machine_type === 'cnc';
+    body.innerHTML = jobPopupSkeletonHtml(job, isLaserLike);
+    body.dataset.laserLike = isLaserLike ? '1' : '0';
+    jobPopupBuiltKey = railJobKey(job);
+
+    // Vista previa: busca el archivo en la biblioteca por nombre.
+    const msg = body.querySelector('[data-jp="viewer-msg"]');
+    const showMsg = text => { if (msg) { msg.textContent = text; msg.hidden = !text; } };
+    (async () => {
+        let source = null;
+        try {
+            const response = await fetch(`/api/jobs/file-source?name=${encodeURIComponent(job.filename || '')}`);
+            if (response.ok) source = await response.json();
+        } catch (_) { /* sin red: se prueba el respaldo */ }
+        if (!source) source = await jobFileSourceFallback(job);
+        if (jobPopupBuiltKey !== railJobKey(job)) return;   // se cerró o cambió de trabajo
+        if (!source) { showMsg(t('jpNoPreview')); }
+        if (isLaserLike) {
+            const img = body.querySelector('[data-jp="trace"]');
+            if (source && img) {
+                img.src = `/api/gcode/thumbnail?path=${encodeURIComponent(source.path)}&kind=${job.machine_type === 'cnc' ? 'cnc' : 'laser'}`;
+                img.onload = () => { img.hidden = false; showMsg(''); };
+                img.onerror = () => showMsg(t('jpNoPreview'));
+            }
+            return;
+        }
+        const host = body.querySelector('[data-jp="viewer"]');
+        if (!host || !window.NopalJobViewer) { showMsg(t('jpNoPreview')); return; }
+        try {
+            jobPopupViewer = window.NopalJobViewer.create(host, { progress: job.progress, label: t('jpViewAlt') });
+            if (!jobPopupViewer) { showMsg(t('jpNoPreview')); return; }
+            const result = await jobPopupViewer.load(source ? source.url : null);
+            if (result === 'ok') showMsg('');
+            else if (result === 'empty') showMsg(source ? t('jpNoPath') : t('jpNoPreview'));
+        } catch (error) {
+            console.error(error);
+            showMsg(t('jpNoPreview'));
+        }
+    })();
+
+    const cam = body.querySelector('[data-jp="camera"]');
+    if (cam && job.device_type && job.device_id) {
+        cam.innerHTML = `<div class="panel-job-camera" data-cam-container="${escapeHtml(job.device_type)}:${escapeHtml(job.device_id)}"></div>`;
+        mountCameraCardsIn(cam);
+    }
+}
+
+function updateJobPopup(job, body) {
+    const printer = jobPopupPrinterFor(job);
+    const pj = printer?.job || {};
+    const progress = Math.max(0, Math.min(100, Math.round(job.progress ?? pj.progress ?? 0)));
+    const paused = job.state === 'paused';
+
+    const state = body.querySelector('[data-jp="state"]');
+    if (state) {
+        state.textContent = t(paused ? 'jobsRailPaused' : 'jpStateRunning');
+        state.classList.toggle('is-paused', paused);
+    }
+    jobPopupSet(body, 'pct', `${progress}%`);
+    const ring = body.querySelector('[data-jp="ring"]');
+    if (ring) ring.style.strokeDashoffset = String(JP_RING_LENGTH * (1 - progress / 100));
+    const bar = body.querySelector('[data-jp="bar"]');
+    if (bar) bar.style.width = `${progress}%`;
+
+    const remaining = job.time_remaining_s != null ? formatSecondsShort(job.time_remaining_s) : (pj.estimated_remaining != null ? formatSecondsShort(pj.estimated_remaining) : '—');
+    jobPopupSet(body, 'remaining', remaining);
+    const elapsedRow = body.querySelector('[data-jp-row="elapsed"]');
+    if (elapsedRow) elapsedRow.hidden = pj.print_duration == null;
+    if (pj.print_duration != null) jobPopupSet(body, 'elapsed', formatSecondsShort(pj.print_duration));
+    const layers = job.current_layer != null && job.total_layer ? `${job.current_layer} / ${job.total_layer}` : null;
+    const layersRow = body.querySelector('[data-jp-row="layers"]');
+    if (layersRow) layersRow.hidden = !layers;
+    if (layers) jobPopupSet(body, 'layers', layers);
+    const speedRow = body.querySelector('[data-jp-row="speed"]');
+    if (speedRow) speedRow.hidden = pj.speed == null;
+    if (pj.speed != null) jobPopupSet(body, 'speed', `${Math.round(pj.speed)} mm/s`);
+
+    if (jobPopupViewer) jobPopupViewer.setProgress(progress);
+
+    // Temperaturas: solo Klipper las trae en este momento.
+    const temps = body.querySelector('[data-jp="temps"]');
+    const d = printer?.data;
+    if (temps) {
+        temps.hidden = !d;
+        if (d) {
+            const fmt = v => (v == null ? '—' : `${Number(v).toFixed(1)} °C`);
+            const tgt = v => (v ? `${Math.round(v)} °C` : '—');
+            jobPopupSet(body, 't-ext', fmt(d.extruder?.temperature));
+            jobPopupSet(body, 't-ext-target', tgt(d.extruder?.target));
+            jobPopupSet(body, 't-bed', fmt(d.heater_bed?.temperature));
+            jobPopupSet(body, 't-bed-target', tgt(d.heater_bed?.target));
+        }
     }
 
-    printQueue.innerHTML = activeJobs.map(activePrintCardHtml).join('');
+    // Controles según el tipo de máquina.
+    const actions = body.querySelector('[data-jp="actions"]');
+    const note = body.querySelector('[data-jp="note"]');
+    const klipper = !!printer;
+    const controllable = klipper || railJobSupportsControls(job);
+    if (actions) {
+        const sig = `${controllable}|${paused}|${klipper && mutedActivePrintPorts.has(printer.port)}`;
+        if (actions.dataset.sig !== sig) {
+            actions.dataset.sig = sig;
+            actions.innerHTML = controllable ? `
+                <button type="button" class="jp-btn jp-btn-primary" data-jp-action="${paused ? 'resume' : 'pause'}">${escapeHtml(t(paused ? 'activePrintResume' : 'activePrintPause'))}</button>
+                <button type="button" class="jp-btn jp-btn-danger" data-jp-action="cancel">${escapeHtml(t('activePrintStop'))}</button>
+                ${klipper ? `<button type="button" class="jp-btn" data-jp-action="mute">${escapeHtml(t(mutedActivePrintPorts.has(printer.port) ? 'activePrintUnmute' : 'activePrintMute'))}</button>` : ''}` : '';
+        }
+    }
+    if (note) note.hidden = controllable;
+    const full = body.querySelector('[data-jp="fullscreen"]');
+    if (full) full.hidden = !klipper;
+}
 
-    printQueue.querySelectorAll('.active-print-action-btn').forEach(btn => {
-        btn.addEventListener('click', () => handleActivePrintAction(btn.dataset.action, Number(btn.dataset.port)));
-    });
-    printQueue.querySelectorAll('.active-print-fullscreen-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const printer = allPrinters.find(p => p.port === Number(btn.dataset.port));
-            if (printer) openPrinterModal(printer);
-        });
-    });
+async function runJobPopupAction(action) {
+    const job = railJobs.find(j => railJobKey(j) === openJobPopupKey);
+    if (!job) return;
+    if (action === 'reset-view') { jobPopupViewer?.resetView(); return; }
+    const printer = jobPopupPrinterFor(job);
+    if (action === 'fullscreen') { if (printer) { closeJobPopup(); openPrinterModal(printer); } return; }
+    if (printer) {
+        await handleActivePrintAction(action, printer.port);
+    } else if (job.device_type === 'marlin') {
+        await handleMarlinQuickAction(action, job.device);
+    } else if (job.device_type === 'laser' || job.device_type === 'cnc') {
+        await handleLaserQuickAction(action, job.host);
+    }
+    loadDashboardPanel();
+}
+
+function refreshJobPopup() {
+    if (!openJobPopupKey) return;
+    const el = document.getElementById('job-popup');
+    const body = document.getElementById('job-popup-body');
+    if (!el || !body) return;
+    const job = railJobs.find(j => railJobKey(j) === openJobPopupKey);
+    if (!job) { closeJobPopup(); return; }   // el trabajo terminó
+    if (jobPopupBuiltKey !== openJobPopupKey) buildJobPopup(job, body);
+    updateJobPopup(job, body);
 }
 
 async function handleActivePrintAction(action, port) {
@@ -4819,12 +5372,19 @@ function renderPanelAlerts(data) {
 // configurado algo aparte (un sensor DHT11 como ambiente del taller,
 // potencias en Cotizador, o NOPAL Intelligence activada) y no tiene
 // sentido ocupar espacio con una ficha que nunca va a tener nada.
+let panelAmbientLast = null;
 function renderPanelMiniCards(data) {
     const ambientCard = document.getElementById('panel-ambient-card');
     if (ambientCard) {
-        ambientCard.hidden = data.ambient == null;
-        if (data.ambient != null) {
-            document.getElementById('panel-ambient-value').textContent = `${data.ambient}°C`;
+        // El sensor DHT11 falla de vez en cuando y devuelve vacío por una
+        // consulta; sin esto la ficha parpadeaba y desaparecía. Se conserva
+        // el último dato bueno hasta 3 minutos antes de ocultarla.
+        const now = Date.now();
+        if (data.ambient != null) panelAmbientLast = { value: data.ambient, at: now };
+        const fresh = panelAmbientLast && now - panelAmbientLast.at < 180000;
+        ambientCard.hidden = !fresh;
+        if (fresh) {
+            document.getElementById('panel-ambient-value').textContent = `${panelAmbientLast.value}°C`;
         }
     }
 
@@ -4838,7 +5398,11 @@ function renderPanelMiniCards(data) {
 
     const maintenanceCard = document.getElementById('panel-maintenance-card');
     if (maintenanceCard) {
-        maintenanceCard.hidden = data.maintenance == null;
+        // El mantenimiento solo se muestra con el taller en reposo total: con
+        // cualquier trabajo en curso (3D, láser o CNC) no es momento de apagar
+        // nada, y el hueco lo gana el resto de las fichas.
+        const hayTrabajos = ((data.jobs && data.jobs.active) || []).length > 0;
+        maintenanceCard.hidden = data.maintenance == null || hayTrabajos;
         if (data.maintenance != null) {
             document.getElementById('panel-maintenance-value').textContent = data.maintenance;
         }
@@ -4850,6 +5414,7 @@ function renderDashboardPanel(data) {
     renderPanelHost(data);
     renderPanelDevices(data);
     renderPanelJobs(data);
+    renderJobsRail((data.jobs && data.jobs.active) || []);
     renderPanelAlerts(data);
     renderPanelMiniCards(data);
 }
@@ -6583,28 +7148,149 @@ function createModulePageScope(config) {
     return { apply, openModal, closeModal };
 }
 
-const settingsModulesPageScope = createModulePageScope({
-    storagePrefix: 'settingsModulesLayout_',
-    moduleDefs: SETTINGS_MODULE_DEFS,
-    groupsElementId: 'settings-modules-groups',
-    modalId: 'settings-module-customizer-modal',
-    modalTabsId: 'settings-module-customizer-tabs',
-    modalGroupsId: 'settings-module-customizer-groups',
-    customizeBtnId: 'settings-customize-btn',
-    modalCloseId: 'settings-module-customizer-modal-close',
-    modalBackdropId: 'settings-module-customizer-modal-backdrop',
-    addGroupBtnId: 'settings-module-customizer-add-group-btn',
-    resetBtnId: 'settings-module-customizer-reset-btn',
-    defaultGroups: [
-        { id: 'general', nameKey: 'settingsModuleGroupDefaultGeneral', keys: SETTINGS_MODULE_DEFS.map(mod => mod.key) },
-    ],
-    isModuleAllowed: key => isSettingsModuleAllowedForRole(key),
-});
+// ── Configuración por pestañas ── Reemplaza al personalizador por grupos
+// (createModulePageScope sigue definido arriba pero ya no se instancia para
+// Configuración: sus ids #settings-modules-groups / #settings-customize-btn
+// dejaron de existir y el modal #settings-module-customizer-modal queda
+// inerte). Las tarjetas siguen viviendo en #settings-modules-pool y se mueven
+// a su panel; sus ids y handlers no cambian.
+const SETTINGS_TAB_DEFS = [
+    { id: 'general', modules: ['general'] },
+    { id: 'appearance', modules: ['appearance', 'appearanceOrder', 'appearanceOther'] },
+    { id: 'ai', modules: ['ai', 'aiBehavior', 'aiAdvanced'] },
+    { id: 'users', modules: ['users', 'tunascreen'] },
+    { id: 'devices', modules: ['devices', 'accessories'] },
+    { id: 'system', modules: ['backup', 'logsConfig', 'logs', 'updates', 'about'] },
+];
+const SETTINGS_ACTIVE_TAB_KEY = 'settingsActiveTab';
+let settingsActiveTab = null;
 
-// Wrapper con el mismo nombre que usaba la versión fusionada — switchSection()
-// lo sigue llamando por nombre al entrar a Configuración.
+function isSettingsTabAllowed(def) {
+    return def.modules.some(key => isSettingsModuleAllowedForRole(key));
+}
+
+function readStoredSettingsTab() {
+    try { return localStorage.getItem(SETTINGS_ACTIVE_TAB_KEY); } catch (error) { return null; }
+}
+
+// Mueve las tarjetas a su panel (una sola vez), oculta las pestañas que el
+// rol actual no puede usar y deja activa una pestaña válida.
+function renderSettingsTabs() {
+    const tablist = document.getElementById('settings-tabs');
+    if (!tablist) return;
+    SETTINGS_TAB_DEFS.forEach(def => {
+        const panel = document.getElementById(`st-panel-${def.id}`);
+        if (!panel) return;
+        def.modules.forEach(key => {
+            const card = document.querySelector(`[data-settings-module="${key}"]`);
+            if (card && card.parentElement !== panel) panel.appendChild(card);
+        });
+        const tab = document.getElementById(`st-tab-${def.id}`);
+        if (tab) tab.hidden = !isSettingsTabAllowed(def);
+    });
+    const allowed = SETTINGS_TAB_DEFS.filter(isSettingsTabAllowed).map(def => def.id);
+    let target = settingsActiveTab || readStoredSettingsTab();
+    if (!allowed.includes(target)) target = allowed[0] || 'general';
+    activateSettingsTab(target, { persist: false });
+}
+
+function activateSettingsTab(id, { focus = false, persist = true } = {}) {
+    const def = SETTINGS_TAB_DEFS.find(d => d.id === id);
+    if (!def || !isSettingsTabAllowed(def)) return false;
+    // Solo una elección real del usuario pisa la preferencia guardada: el
+    // render inicial (antes de conocer el rol) cae a 'general' sin recordarlo.
+    if (persist) settingsActiveTab = id;
+    SETTINGS_TAB_DEFS.forEach(d => {
+        const tab = document.getElementById(`st-tab-${d.id}`);
+        const panel = document.getElementById(`st-panel-${d.id}`);
+        const on = d.id === id;
+        if (tab) {
+            tab.setAttribute('aria-selected', on ? 'true' : 'false');
+            tab.tabIndex = on ? 0 : -1;
+            tab.classList.toggle('active', on);
+        }
+        if (panel) panel.hidden = !on;
+    });
+    if (persist) {
+        try { localStorage.setItem(SETTINGS_ACTIVE_TAB_KEY, id); } catch (error) { /* modo privado */ }
+    }
+    if (focus) document.getElementById(`st-tab-${id}`)?.focus();
+    return true;
+}
+
+// Activa la pestaña que contiene este elemento (o id) y lo muestra. Lo usan
+// los botones de otras secciones que mandan a una tarjeta concreta.
+function revealInSettings(target, scrollOptions = { behavior: 'smooth', block: 'center' }) {
+    const el = typeof target === 'string' ? document.getElementById(target) : target;
+    if (!el) return;
+    const key = el.closest('[data-settings-module]')?.dataset.settingsModule;
+    const def = SETTINGS_TAB_DEFS.find(d => d.modules.includes(key));
+    if (def) activateSettingsTab(def.id);
+    el.scrollIntoView(scrollOptions);
+}
+
+(function initSettingsTabs() {
+    const tablist = document.getElementById('settings-tabs');
+    if (!tablist) return;
+    tablist.addEventListener('click', event => {
+        const tab = event.target.closest('[data-st-tab]');
+        if (tab && !tab.hidden) activateSettingsTab(tab.dataset.stTab);
+    });
+    tablist.addEventListener('keydown', event => {
+        const tabs = Array.from(tablist.querySelectorAll('[data-st-tab]')).filter(tab => !tab.hidden);
+        const index = tabs.indexOf(document.activeElement);
+        if (index < 0) return;
+        let next = null;
+        if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+        else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === 'Home') next = tabs[0];
+        else if (event.key === 'End') next = tabs[tabs.length - 1];
+        if (!next) return;
+        event.preventDefault();
+        activateSettingsTab(next.dataset.stTab, { focus: true });
+    });
+    document.getElementById('st-session-logout-btn')?.addEventListener('click', () => {
+        document.getElementById('topbar-logout-btn')?.click();
+    });
+    const hostEl = document.getElementById('st-server-host');
+    if (hostEl && location.host) {
+        hostEl.textContent = location.host;
+        hostEl.hidden = false;
+    }
+    renderSettingsTabs();
+})();
+
+// Tarjeta "Esta sesión": solo datos que el frontend ya tiene.
+function updateSettingsSessionCard(user = currentAuthUser) {
+    if (!user) return;
+    const nameEl = document.getElementById('st-session-name');
+    const avatarEl = document.getElementById('st-session-avatar');
+    const roleEl = document.getElementById('st-session-role');
+    if (nameEl) nameEl.textContent = user.username || '—';
+    if (avatarEl) avatarEl.textContent = (user.username || '?').slice(0, 1).toUpperCase();
+    if (roleEl) {
+        roleEl.textContent = user.role === 'admin' ? t('roleAdmin') : t('roleOperator');
+        roleEl.hidden = false;
+    }
+}
+
+// Tarjeta "Servidor": versión y rama salen del mismo diagnóstico que "Acerca de".
+function updateSettingsServerCard(diag) {
+    const el = document.getElementById('st-server-version');
+    if (!el) return;
+    if (!diag || !diag.app_version) {
+        el.hidden = true;
+        return;
+    }
+    el.textContent = t('settingsServerVersionLine')
+        .replace('{version}', diag.app_version)
+        .replace('{branch}', diag.branch || t('aboutUnavailable'));
+    el.hidden = false;
+}
+
+// Nombre histórico: switchSection() lo llama al entrar a Configuración.
 function applySettingsModulesLayout() {
-    settingsModulesPageScope.apply();
+    renderSettingsTabs();
 }
 
 // ── Centro de ayuda ── Sidebar de categorías + buscador + panel de tarjetas
@@ -8406,8 +9092,11 @@ function klipperDeviceState(printer, isHeating) {
     const estado = (printer.state || '').toLowerCase();
     const enLinea = printer.status === 'online';
     if (!enLinea) return 'offline';
-    if (estado === 'printing') return 'printing';
-    if (estado === 'paused') return 'paused';
+    // El estado del trabajo vive en job.state (print_stats de Klipper); el
+    // `state` de la impresora es el de Klippy y dice "ready" imprimiendo.
+    const trabajo = (printer.job?.state || '').toLowerCase();
+    if (trabajo === 'printing' || estado === 'printing') return 'printing';
+    if (trabajo === 'paused' || estado === 'paused') return 'paused';
     if (['error', 'shutdown', 'disconnected'].includes(estado)) return 'error';
     if (isHeating) return 'heating';
     return 'idle';
@@ -9099,7 +9788,7 @@ function deviceCardHtml(d) {
             <div class="dev-card-id">
                 <span class="dev-card-name" title="${escapeHtml(d.name)}">${escapeHtml(d.name)}</span>
                 <span class="dev-card-type">${escapeHtml(d.typeLabel)}</span>
-                <span class="dev-badge">${escapeHtml(d.stateLabel)}</span>
+                <span class="dev-badge">${escapeHtml(deviceIsBusy(d.state) && d.state !== 'paused' ? t('devStateWorking') : d.stateLabel)}</span>
             </div>
             <div class="dev-card-head-right">
                 ${conexion}
@@ -9517,8 +10206,23 @@ if (searchModelsInput) {
 
 function renderUploadingRow(tableContainerId, filename) {
     const container = document.getElementById(tableContainerId);
-    const tbody = container ? container.querySelector('tbody') : null;
-    if (!tbody) return null;
+    if (!container) return null;
+    const tbody = container.querySelector('tbody');
+    if (!tbody) {
+        // Vista de mosaico (sin tabla): la barra de progreso va como una
+        // tarjeta al principio de la lista, con las mismas barras.
+        const card = document.createElement('div');
+        card.className = 'uploading-row uploading-row-card';
+        card.innerHTML = `
+            <div class="uploading-info">
+                <strong>${escapeHtml(filename)}</strong>
+                <div class="upload-progress-track" title="Subida"><div class="upload-progress-fill" style="width:0%"></div></div>
+                <div class="upload-progress-track upload-render-track" title="Renderizado" hidden><div class="upload-progress-fill upload-render-fill" style="width:0%"></div></div>
+                <small class="upload-phase-label"></small>
+            </div>`;
+        container.insertBefore(card, container.firstChild);
+        return card;
+    }
 
     const row = document.createElement('tr');
     row.className = 'uploading-row';
@@ -9528,12 +10232,39 @@ function renderUploadingRow(tableContainerId, filename) {
             <svg class="green-bg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h3l2-2h4l2 2h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M8 11h8"/><path d="M8 15h8"/></svg>
             <div class="uploading-info">
                 <strong>${filename}</strong>
-                <div class="upload-progress-track"><div class="upload-progress-fill" style="width:0%"></div></div>
+                <div class="upload-progress-track" title="Subida"><div class="upload-progress-fill" style="width:0%"></div></div>
+                <div class="upload-progress-track upload-render-track" title="Renderizado" hidden><div class="upload-progress-fill upload-render-fill" style="width:0%"></div></div>
+                <small class="upload-phase-label"></small>
             </div>
         </td>
     `;
     tbody.insertBefore(row, tbody.firstChild);
     return row;
+}
+
+// Sondea el avance del render de un G-code recién subido y lo pinta en la
+// segunda barra de la fila. Termina cuando el servidor lo da por hecho, si el
+// render falla (estado "none") o a los 20 minutos, para no dejar la fila colgada.
+async function followGcodeRender(relPath, track, fill, label) {
+    track.hidden = false;
+    if (label) label.textContent = 'Renderizando…';
+    const deadline = Date.now() + 20 * 60000;
+    while (Date.now() < deadline) {
+        let state = null;
+        try {
+            const response = await fetch(`/api/gcode/render-progress?path=${encodeURIComponent(relPath)}`);
+            if (response.ok) state = await response.json();
+        } catch (_) { /* red intermitente: se reintenta */ }
+        if (state) {
+            fill.style.width = `${state.percent}%`;
+            if (state.status === 'done') {
+                if (label) label.textContent = 'Listo';
+                return;
+            }
+            if (state.status === 'none') return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 400));
+    }
 }
 
 function wireUploadButton(btnId, inputId, type, getPath, tableContainerId, onDone) {
@@ -9547,6 +10278,10 @@ function wireUploadButton(btnId, inputId, type, getPath, tableContainerId, onDon
         return new Promise(resolve => {
             const row = renderUploadingRow(tableContainerId, file.name);
             const progressFill = row ? row.querySelector('.upload-progress-fill') : null;
+            const renderTrack = row ? row.querySelector('.upload-render-track') : null;
+            const renderFill = row ? row.querySelector('.upload-render-fill') : null;
+            const phaseLabel = row ? row.querySelector('.upload-phase-label') : null;
+            if (phaseLabel) phaseLabel.textContent = 'Subiendo…';
 
             const formData = new FormData();
             formData.append('file', file);
@@ -9562,10 +10297,20 @@ function wireUploadButton(btnId, inputId, type, getPath, tableContainerId, onDon
                 }
             });
 
-            xhr.addEventListener('load', () => {
+            xhr.addEventListener('load', async () => {
                 if (!(xhr.status >= 200 && xhr.status < 300)) {
                     if (row) row.remove();
                     appAlert(`No se pudo subir "${file.name}".`, '', 'danger');
+                    resolve();
+                    return;
+                }
+                // Un G-code se renderiza en el servidor justo después de subir:
+                // la fila sigue visible con su segunda barra hasta que termina,
+                // para que se vea dónde va.
+                if (type === 'gcode' && row && renderTrack && renderFill) {
+                    let uploaded = {};
+                    try { uploaded = JSON.parse(xhr.responseText); } catch (_) { /* sin ruta: no hay qué seguir */ }
+                    if (uploaded.path) await followGcodeRender(uploaded.path, renderTrack, renderFill, phaseLabel);
                 }
                 resolve();
             });
@@ -9629,6 +10374,190 @@ function wireLibraryDropzone(zoneEl, uploadFiles) {
         uploadFiles(Array.from(event.dataTransfer.files));
     });
 }
+
+// ── Soltar archivos desde cualquier pantalla ──
+// Al arrastrar un archivo del sistema sobre la ventana aparece una capa con
+// dos destinos (Impresión 3D / Láser-Grabado). Dentro de las tarjetas de
+// biblioteca no aparece: ahí ya sube directo la zona propia de cada una.
+
+function globalDropTarget(destination) {
+    // La biblioteca de Impresión 3D lista modelos y también G-code; la de
+    // Archivos (láser/CNC) solo G-code. El destino manda, no la extensión.
+    if (destination === 'print') {
+        return { type: 'model', path: '', label: t('globalDropLabel3dModels') };
+    }
+    return { type: 'gcode', path: '', label: t('globalDropLabelFiles') };
+}
+
+// Tarjetitas flotantes de progreso para subidas que no ocurren dentro de una
+// tabla (soltar desde cualquier pantalla): nombre, barra y resultado.
+function createUploadToast(name) {
+    let box = document.getElementById('upload-toasts');
+    if (!box) {
+        box = document.createElement('div');
+        box.id = 'upload-toasts';
+        box.setAttribute('role', 'status');
+        box.setAttribute('aria-live', 'polite');
+        document.body.appendChild(box);
+    }
+    const el = document.createElement('div');
+    el.className = 'upload-toast';
+    el.innerHTML = `<strong></strong><div class="upload-progress-track"><div class="upload-progress-fill" style="width:0%"></div></div><small></small>`;
+    el.querySelector('strong').textContent = name;
+    box.appendChild(el);
+    const fill = el.querySelector('.upload-progress-fill');
+    const label = el.querySelector('small');
+    label.textContent = t('uploadToastUploading');
+    return {
+        progress(pct) { fill.style.width = `${pct}%`; label.textContent = `${t('uploadToastUploading')} ${pct}%`; },
+        done(text) { fill.style.width = '100%'; el.classList.add('is-done'); label.textContent = text; setTimeout(() => el.remove(), 3500); },
+        fail(text) { el.classList.add('is-error'); label.textContent = text; setTimeout(() => el.remove(), 6000); },
+    };
+}
+
+function globalDropUpload(file, destination) {
+    const target = globalDropTarget(destination);
+    const toast = createUploadToast(file.name);
+    return new Promise((resolve, reject) => {
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('path', target.path);
+        formData.append('type', target.type);
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/upload');
+        xhr.upload.addEventListener('progress', event => {
+            if (event.lengthComputable) toast.progress(Math.round((event.loaded / event.total) * 100));
+        });
+        xhr.addEventListener('load', () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                toast.done(`${t('uploadToastDone')} ${target.label}`);
+                resolve(target);
+                return;
+            }
+            let detail = '';
+            try { detail = JSON.parse(xhr.responseText).detail || ''; } catch (_) { /* respuesta sin JSON */ }
+            toast.fail(detail || t('uploadToastFailed'));
+            reject(new Error(detail || `No se pudo subir "${file.name}".`));
+        });
+        xhr.addEventListener('error', () => { toast.fail(t('uploadToastFailed')); reject(new Error(`No se pudo subir "${file.name}".`)); });
+        xhr.send(formData);
+    });
+}
+
+async function globalDropHandle(files, destination) {
+    let ok = 0;
+    let lastLabel = '';
+    for (const file of files) {
+        try {
+            const target = await globalDropUpload(file, destination);
+            lastLabel = target.label;
+            ok += 1;
+        } catch (error) {
+            console.error(error);
+            showToast(error.message, 'danger');
+        }
+    }
+    if (!ok) return;
+    showToast(t('globalDropDone').replace('{n}', ok).replace('{dest}', lastLabel));
+    try {
+        gcodePage = 1;
+        modelsPage = 1;
+        loadModels();
+        loadModelsFolder(currentModelsPath);
+        loadGcodeFolder(currentGcodePath);
+    } catch (_) { /* la biblioteca aún no se ha abierto: se carga al entrar */ }
+}
+
+function initGlobalDropOverlay() {
+    const icon3d = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>';
+    const iconLaser = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6v5l-2 3h-2L9 8z"/><path d="M12 13v3M8 15l1.5 1.5M16 15l-1.5 1.5M4 20h16"/></svg>';
+    const overlay = document.createElement('div');
+    overlay.id = 'global-drop-overlay';
+    overlay.setAttribute('aria-hidden', 'true');
+    // Se pinta al aparecer, no al cargar, para respetar el idioma vigente.
+    const render = () => { overlay.innerHTML = `
+        <div class="global-drop-panel">
+            <h2 class="global-drop-title">${escapeHtml(t('globalDropTitle'))}</h2>
+            <p class="global-drop-sub">${escapeHtml(t('globalDropSubtitle'))}</p>
+            <div class="global-drop-zones">
+                <div class="global-drop-zone global-drop-zone-print" data-dest="print">
+                    ${icon3d}
+                    <strong>${escapeHtml(t('globalDrop3dTitle'))}</strong>
+                    <span>${escapeHtml(t('globalDrop3dHint'))}</span>
+                </div>
+                <div class="global-drop-zone global-drop-zone-laser" data-dest="laser">
+                    ${iconLaser}
+                    <strong>${escapeHtml(t('globalDropLaserTitle'))}</strong>
+                    <span>${escapeHtml(t('globalDropLaserHint'))}</span>
+                </div>
+            </div>
+        </div>`; };
+    document.body.appendChild(overlay);
+
+    // Preferencia por navegador: solo 'off' la apaga; sin valor, está activa.
+    const dropEnabled = () => { try { return localStorage.getItem('nopalGlobalDrop') !== 'off'; } catch (_) { return true; } };
+    const dropToggle = document.getElementById('global-drop-enabled');
+    if (dropToggle) {
+        dropToggle.checked = dropEnabled();
+        dropToggle.addEventListener('change', () => {
+            try { localStorage.setItem('nopalGlobalDrop', dropToggle.checked ? 'on' : 'off'); } catch (_) { /* sin almacenamiento: vale esta sesión */ }
+        });
+    }
+
+    let depth = 0;
+    const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files');
+    const inLibrary = event => !dropEnabled() || !!event.target.closest?.('.gcode-library-card, .models-table-panel, .custom-theme-bg-dropzone, [data-no-global-drop]');
+    const hide = () => {
+        depth = 0;
+        overlay.classList.remove('visible');
+        overlay.querySelectorAll('.global-drop-zone').forEach(z => z.classList.remove('hot'));
+    };
+
+    document.addEventListener('dragenter', event => {
+        if (!hasFiles(event) || inLibrary(event)) return;
+        depth += 1;
+        if (!overlay.classList.contains('visible')) render();
+        overlay.classList.add('visible');
+    });
+    document.addEventListener('dragover', event => {
+        if (!hasFiles(event) || inLibrary(event)) return;
+        event.preventDefault();
+        const zone = event.target.closest?.('.global-drop-zone');
+        overlay.querySelectorAll('.global-drop-zone').forEach(z => z.classList.toggle('hot', z === zone));
+        event.dataTransfer.dropEffect = zone ? 'copy' : 'none';
+    });
+    document.addEventListener('dragleave', () => {
+        depth = Math.max(0, depth - 1);
+        if (!depth) hide();
+    });
+    document.addEventListener('dragend', hide);
+    document.addEventListener('drop', event => {
+        if (!overlay.classList.contains('visible')) return;
+        event.preventDefault();
+        const zone = event.target.closest?.('.global-drop-zone');
+        const files = Array.from(event.dataTransfer?.files || []);
+        hide();
+        if (zone && files.length) globalDropHandle(files, zone.dataset.dest);
+    });
+    // Esc cierra la capa si se queda abierta.
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+}
+initGlobalDropOverlay();
+
+// Franja de preguntas rápidas de la IA: solo se oculta, las preguntas siguen
+// guardadas. Preferencia por navegador; sin valor, se muestra.
+(function initAiSuggestionsToggle() {
+    const toggle = document.getElementById('ai-show-suggestions');
+    const read = () => { try { return localStorage.getItem('nopalAiSuggestions') !== 'off'; } catch (_) { return true; } };
+    const apply = on => document.body.classList.toggle('ai-suggestions-hidden', !on);
+    apply(read());
+    if (!toggle) return;
+    toggle.checked = read();
+    toggle.addEventListener('change', () => {
+        try { localStorage.setItem('nopalAiSuggestions', toggle.checked ? 'on' : 'off'); } catch (_) { /* vale esta sesión */ }
+        apply(toggle.checked);
+    });
+})();
 
 function wireCreateFolderButton(btnId, type, getPath, onDone) {
     const btn = document.getElementById(btnId);
@@ -9858,12 +10787,23 @@ function wireFileActionButtons(downloadBtnId, renameBtnId, moveBtnId, deleteBtnI
 }
 
 wireLibraryDropzone(
-    document.querySelector('#models-section .gcode-library-card'),
-    wireUploadButton('upload-btn-models', 'upload-input-models', 'model', () => currentModelsPath, 'models-full', () => loadModelsFolder(currentModelsPath))
+    document.querySelector('#models-section .models-table-panel'),
+    wireUploadButton('upload-btn-models', 'upload-input-models', 'model', () => currentModelsPath, 'models-full', () => {
+        // Un filtro como "Recientes" o una búsqueda esconderían el archivo recién subido.
+        modelsFilterMode = 'all'; modelsTagFilter = ''; modelsSearchQuery = ''; modelsPage = 1;
+        const filterSelect = document.getElementById('models-filter-select'); if (filterSelect) filterSelect.value = 'all';
+        const searchInput = document.getElementById('search-models'); if (searchInput) searchInput.value = '';
+        loadModelsFolder(currentModelsPath);
+    })
 );
 wireLibraryDropzone(
     document.querySelector('#gcode-section .gcode-library-card'),
-    wireUploadButton('upload-btn-gcode', 'upload-input-gcode', 'gcode', () => currentGcodePath, 'gcode-table', () => loadGcodeFolder(currentGcodePath))
+    wireUploadButton('upload-btn-gcode', 'upload-input-gcode', 'gcode', () => currentGcodePath, 'gcode-table', () => {
+        gcodeFilterMode = 'all'; gcodeTagFilter = ''; gcodeSearchQuery = ''; gcodePage = 1;
+        const filterSelect = document.getElementById('gcode-filter-select'); if (filterSelect) filterSelect.value = 'all';
+        const searchInput = document.getElementById('search-gcode'); if (searchInput) searchInput.value = '';
+        loadGcodeFolder(currentGcodePath);
+    })
 );
 wireCreateFolderButton('create-folder-btn-models', 'model', () => currentModelsPath, () => loadModelsFolder(currentModelsPath));
 wireCreateFolderButton('create-folder-btn-gcode', 'gcode', () => currentGcodePath, () => loadGcodeFolder(currentGcodePath));
@@ -10343,73 +11283,405 @@ function escapeHtml(value) {
         .replace(/"/g, '&quot;');
 }
 
-function renderConsolePrinterPicker(preferredPort) {
-    const container = document.getElementById('console-printer-picker');
-    if (!container) return preferredPort;
+// ── Consola: máquinas, log y utilidades compartidas (rediseño "cx") ──
+const CX_ICONS = {
+    flame: '<path d="M12 2c1 3.5 5 5.5 5 10a5 5 0 0 1-10 0c0-2 1-3.5 2-4.5 0 2 1 3 2 3 0-3-1-5 1-8.5z"/>',
+    home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h5v-6h4v6h5V10"/>',
+    spool: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/><path d="M12 3v6"/><path d="M12 15v6"/>',
+    layers: '<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>',
+    nozzle: '<path d="M5 3h14v4l-4 5v3l-3 6-3-6v-3L5 7z"/>',
+    power: '<path d="M12 3v9"/><path d="M6.4 6.4a8 8 0 1 0 11.2 0"/>',
+    wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9l-3.8 3.8z"/>',
+    thermometer: '<path d="M14 14.8V3.5a2.5 2.5 0 0 0-5 0v11.3a4.5 4.5 0 1 0 5 0z"/>',
+    bolt: '<path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>',
+    folder: '<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    play: '<path d="M7 4l13 8-13 8z"/>',
+};
+const CX_ICON_LABEL_KEYS = {
+    flame: 'cxIconFlame', home: 'cxIconHome', spool: 'cxIconSpool', layers: 'cxIconLayers', nozzle: 'cxIconNozzle',
+    power: 'cxIconPower', wrench: 'cxIconWrench', thermometer: 'cxIconThermometer', bolt: 'cxIconBolt',
+    folder: 'cxIconFolder', play: 'cxIconPlay',
+};
 
-    if (!allPrinters.length) {
-        container.innerHTML = `<div class="empty-state-small">${t('noPrintersFound')}</div>`;
-        return null;
+function cxIcon(slug, extraClass = '') {
+    const body = CX_ICONS[slug] || CX_ICONS.bolt;
+    return `<svg class="cx-ico ${extraClass}" viewBox="0 0 24 24" aria-hidden="true">${body}</svg>`;
+}
+
+function cxFormat(text, vars) {
+    return String(text).replace(/\{(\w+)\}/g, (_, key) => (vars && vars[key] != null ? vars[key] : ''));
+}
+
+function cxIsAdmin() {
+    return currentAuthUser?.role === 'admin';
+}
+
+function cxDetail(data, fallback) {
+    const detail = data && data.detail;
+    if (typeof detail === 'string' && detail) return detail;
+    if (Array.isArray(detail) && detail.length) {
+        return detail.map(item => (item && item.msg) || '').filter(Boolean).join('. ') || fallback;
     }
+    return fallback;
+}
 
-    const validPorts = allPrinters.map(p => p.port);
-    const nextPort = (preferredPort && validPorts.includes(preferredPort)) ? preferredPort : validPorts[0];
+// fetch JSON con manejo uniforme de errores: lanza Error con el `detail` del backend.
+async function cxRequest(url, options = {}, fallbackMessage = '') {
+    const response = await fetch(url, options);
+    let data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (!response.ok) {
+        const error = new Error(cxDetail(data, fallbackMessage || t('cxLoadFailed')));
+        error.status = response.status;
+        throw error;
+    }
+    return data || {};
+}
 
-    container.innerHTML = allPrinters.map(printer => {
-        const name = getPrinterDisplayName(printer);
-        const active = printer.port === nextPort ? ' active' : '';
-        return `
-            <button type="button" class="printer-picker-card${active}" data-port="${printer.port}">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-                <span>${escapeHtml(name)}</span>
-            </button>
-        `;
-    }).join('');
+function cxJsonOptions(method, body) {
+    return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+}
 
-    container.querySelectorAll('.printer-picker-card').forEach(btn => {
+const cxState = {
+    history: [],
+    histIdx: -1,
+    draft: '',
+    clearedAt: {},
+    autoscroll: true,
+    lastLogSignature: '',
+    lastLogText: '',
+    machineSignature: '',
+    marlinPrinters: [],
+    lasers: [],
+    marlinLoadedAt: 0,
+    systemEntries: [],
+    systemCursor: null,
+    klipperMacros: [],
+    customMacros: [],
+    templates: [],
+    openTemplate: null,
+    editingMacroId: null,
+    tab: 'macros',
+};
+
+let consolePollInterval = null;
+// Selección de la consola: un número (puerto de una Klipper), `m:<device>`
+// (una Marlin) o 'system' (consola principal de NOPAL, solo lectura). Se
+// mantiene el nombre por compatibilidad; es una llave, no siempre un puerto.
+let consoleSelectedPort = null;
+const CX_SYSTEM = 'system';
+const CX_SYSTEM_LOG_LIMIT = 200;
+const CX_MARLIN_REFRESH_MS = 5000;
+
+function cxKind(sel = consoleSelectedPort) {
+    if (sel === CX_SYSTEM) return 'system';
+    if (typeof sel === 'string' && sel.startsWith('m:')) return 'marlin';
+    if (typeof sel === 'string' && sel.startsWith('l:')) return 'laser';
+    return 'klipper';
+}
+function cxDevice(sel = consoleSelectedPort) {
+    return cxKind(sel) === 'marlin' ? sel.slice(2) : null;
+}
+function cxHost(sel = consoleSelectedPort) {
+    return cxKind(sel) === 'laser' ? sel.slice(2) : null;
+}
+function cxSelFromAttr(value) {
+    const text = String(value);
+    return (text === CX_SYSTEM || text.startsWith('m:') || text.startsWith('l:')) ? text : parseInt(text, 10);
+}
+// Cómo se le dice a /api/console/* a qué máquina va la petición.
+function cxTargetParams() {
+    if (cxKind() === 'marlin') return `device=${encodeURIComponent(cxDevice())}`;
+    if (cxKind() === 'laser') return `host=${encodeURIComponent(cxHost())}`;
+    return `port=${consoleSelectedPort}`;
+}
+function cxTargetForm(formData) {
+    if (cxKind() === 'marlin') formData.append('device', cxDevice());
+    else if (cxKind() === 'laser') formData.append('host', cxHost());
+    else formData.append('port', consoleSelectedPort);
+}
+function cxTargetBody(extra = {}) {
+    if (cxKind() === 'marlin') return { device: cxDevice(), ...extra };
+    if (cxKind() === 'laser') return { host: cxHost(), ...extra };
+    return { port: consoleSelectedPort, ...extra };
+}
+// ¿Láser o CNC? Ambos son GRBL; solo cambia la etiqueta y el icono.
+function cxLaserEntry(sel = consoleSelectedPort) {
+    const host = cxHost(sel);
+    return (cxState.lasers || []).find(entry => entry.host === host) || null;
+}
+// Tipo de máquina para las macros y plantillas propias: así una macro de
+// Klipper no aparece en un láser ni al revés. Klipper y Marlin comparten
+// 'printer'. La consola del sistema no tiene macros.
+function cxScope(sel = consoleSelectedPort) {
+    const kind = cxKind(sel);
+    if (kind === 'system') return null;
+    if (kind === 'laser') return cxLaserEntry(sel)?.kind === 'cnc' ? 'cnc' : 'laser';
+    return 'printer';
+}
+// Identidad de color de la consola: 3D azul, láser morado, CNC naranja
+// (tokens --type-* del tema); el sistema conserva el verde de acento.
+function cxModeOf(sel = consoleSelectedPort) {
+    return cxScope(sel) || 'system';
+}
+function cxScopeQuery() {
+    const scope = cxScope();
+    return scope ? `?scope=${scope}` : '';
+}
+
+// ── Máquinas ──
+function cxMachineInfo(printer) {
+    const stateValue = getPrinterEffectiveStateValue(printer);
+    const online = printer.status === 'online' || ['ready', 'printing', 'paused', 'busy', 'standby'].includes(stateValue);
+    let key = 'cxStateReady';
+    let tone = 'ok';
+    if (!online) { key = 'cxStateOffline'; tone = 'off'; }
+    else if (stateValue === 'printing') { key = 'cxStatePrinting'; tone = 'info'; }
+    else if (stateValue === 'paused') { key = 'cxStatePaused'; tone = 'warn'; }
+    else if (stateValue === 'error' || stateValue === 'shutdown') { key = 'cxStateError'; tone = 'danger'; }
+    const temps = printer.temps || {};
+    const data = printer.data || printer.status?.status || {};
+    const pick = (a, b) => (typeof a === 'number' ? a : (typeof b === 'number' ? b : null));
+    const nozzle = pick(temps.extruder?.current, data.extruder?.temperature);
+    const bed = pick(temps.heater_bed?.current, data.heater_bed?.temperature);
+    return { online, key, tone, nozzle: online ? nozzle : null, bed: online ? bed : null };
+}
+
+function cxFormatTemp(value) {
+    return typeof value === 'number' ? `${(Math.round(value * 10) / 10).toFixed(1)}°C` : '—';
+}
+
+function cxMarlinMachineInfo(printer) {
+    const cached = marlinDashboardStatusCache.get(String(printer.device)) || {};
+    const online = Boolean(printer.online);
+    const visual = getMarlinPrinterVisualState({ ...cached, connected: online });
+    let key = 'cxStateReady';
+    let tone = 'ok';
+    if (visual === 'offline') { key = 'cxStateOffline'; tone = 'off'; }
+    else if (visual === 'printing') { key = 'cxStatePrinting'; tone = 'info'; }
+    else if (visual === 'paused') { key = 'cxStatePaused'; tone = 'warn'; }
+    const pick = value => (typeof value === 'number' ? value : null);
+    return {
+        online, key, tone,
+        nozzle: online ? pick(cached.extruder?.current ?? cached.extruder0?.current) : null,
+        bed: online ? pick(cached.heater_bed?.current) : null,
+    };
+}
+
+function cxMachinesSignature() {
+    return JSON.stringify([
+        (allPrinters || []).map(p => {
+            const info = cxMachineInfo(p);
+            return [p.port, getPrinterDisplayName(p), info.key, info.nozzle, info.bed];
+        }),
+        (cxState.marlinPrinters || []).map(p => {
+            const info = cxMarlinMachineInfo(p);
+            return [p.device, p.name, info.key, info.nozzle, info.bed];
+        }),
+        (cxState.lasers || []).map(l => [l.host, l.name, l.kind, Boolean(l.online)]),
+    ]);
+}
+
+// Las Marlin y los láser/CNC no salen de /api/printers/status (eso es
+// Klipper): se piden a sus registros, a lo sumo cada CX_MARLIN_REFRESH_MS.
+async function cxLoadExtraMachines(force = false) {
+    if (!force && Date.now() - cxState.marlinLoadedAt < CX_MARLIN_REFRESH_MS) return;
+    cxState.marlinLoadedAt = Date.now();
+    const [marlin, lasers] = await Promise.allSettled([
+        cxRequest('/api/marlin-printers/registry/status'),
+        cxRequest('/api/laser/registry/status'),
+    ]);
+    // Un fallo puntual no borra las que ya se mostraban.
+    if (marlin.status === 'fulfilled') cxState.marlinPrinters = Array.isArray(marlin.value.printers) ? marlin.value.printers : [];
+    else console.error(marlin.reason);
+    if (lasers.status === 'fulfilled') cxState.lasers = Array.isArray(lasers.value.lasers) ? lasers.value.lasers : [];
+    else console.error(lasers.reason);
+}
+
+const CX_ICON_SYSTEM = '<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>';
+const CX_ICON_PRINTER = '<path d="M21 16V8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7L12 12l8.7-5"/><path d="M12 22V12"/>';
+
+function cxMachineCardHtml({ sel, name, icon, key, tone, online, line2 }) {
+    const active = sel === consoleSelectedPort;
+    const tip = active ? t('cxMachineActiveTip') : t('cxMachineSelectTip');
+    return `
+        <button type="button" class="cx-machine${active ? ' active' : ''}${online ? '' : ' offline'}" data-sel="${escapeHtml(sel)}" data-type="${cxModeOf(sel)}" aria-pressed="${active}" title="${escapeHtml(tip)}">
+            <span class="cx-machine-top">
+                <svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>
+                <span class="cx-machine-name">${escapeHtml(name)}</span>
+                <span class="cx-chip cx-chip-${tone}">${escapeHtml(t(key))}</span>
+            </span>
+            ${line2}
+        </button>
+    `;
+}
+
+function cxTempsLine(info) {
+    return `
+        <span class="cx-machine-temps">
+            <span><svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true">${CX_ICONS.thermometer}</svg><span class="cx-sr">${escapeHtml(t('cxNozzle'))} </span><b>${cxFormatTemp(info.nozzle)}</b></span>
+            <span><svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true">${CX_ICONS.layers}</svg><span class="cx-sr">${escapeHtml(t('cxBed'))} </span><b>${cxFormatTemp(info.bed)}</b></span>
+        </span>`;
+}
+
+// Orden fijo: primero la consola principal del sistema, luego las Klipper y
+// al final las Marlin.
+function renderConsolePrinterPicker(preferredSel) {
+    const container = document.getElementById('console-printer-picker');
+    if (!container) return preferredSel;
+
+    const klipper = allPrinters || [];
+    const marlin = cxState.marlinPrinters || [];
+    const lasers = cxState.lasers || [];
+    const valid = [CX_SYSTEM, ...klipper.map(p => p.port), ...marlin.map(p => `m:${p.device}`), ...lasers.map(l => `l:${l.host}`)];
+    const next = valid.includes(preferredSel) ? preferredSel : CX_SYSTEM;
+    consoleSelectedPort = next;
+    cxState.machineSignature = cxMachinesSignature();
+
+    const cards = [cxMachineCardHtml({
+        sel: CX_SYSTEM, name: t('cxSystemName'), icon: CX_ICON_SYSTEM, key: 'cxStateLive', tone: 'ok', online: true,
+        line2: `<span class="cx-machine-temps"><span>${escapeHtml(t('cxSystemSubtitle'))}</span></span>`,
+    })];
+    klipper.forEach(printer => {
+        const info = cxMachineInfo(printer);
+        cards.push(cxMachineCardHtml({
+            sel: printer.port, name: getPrinterDisplayName(printer), icon: CX_ICON_PRINTER,
+            key: info.key, tone: info.tone, online: info.online, line2: cxTempsLine(info),
+        }));
+    });
+    marlin.forEach(printer => {
+        const info = cxMarlinMachineInfo(printer);
+        cards.push(cxMachineCardHtml({
+            sel: `m:${printer.device}`, name: printer.name || printer.device, icon: CX_ICON_PRINTER,
+            key: info.key, tone: info.tone, online: info.online, line2: cxTempsLine(info),
+        }));
+    });
+    lasers.forEach(entry => {
+        const isCnc = entry.kind === 'cnc';
+        const online = Boolean(entry.online);
+        cards.push(cxMachineCardHtml({
+            sel: `l:${entry.host}`, name: entry.name || entry.host,
+            icon: isCnc ? CX_ICONS.wrench : CX_ICONS.bolt,
+            key: online ? 'cxStateReady' : 'cxStateOffline', tone: online ? 'ok' : 'off', online,
+            line2: `<span class="cx-machine-temps"><span>${escapeHtml(isCnc ? 'CNC' : t('cxKindLaser'))} · GRBL</span></span>`,
+        }));
+    });
+    container.innerHTML = cards.join('');
+
+    container.querySelectorAll('.cx-machine').forEach(btn => {
         btn.addEventListener('click', () => {
-            const port = parseInt(btn.dataset.port, 10);
-            if (port === consoleSelectedPort) return;
-            consoleSelectedPort = port;
-            container.querySelectorAll('.printer-picker-card').forEach(el => {
-                el.classList.toggle('active', parseInt(el.dataset.port, 10) === port);
-            });
+            const sel = cxSelFromAttr(btn.dataset.sel);
+            if (sel === consoleSelectedPort) return;
+            consoleSelectedPort = sel;
+            renderConsolePrinterPicker(sel);
+            cxApplyMode();
+            cxState.lastLogSignature = '';
             startConsolePolling();
             loadMacrosForSelectedPrinter();
+            cxLoadTemplates();
+            cxLoadHistory();
         });
     });
 
-    return nextPort;
+    return next;
 }
 
-let consolePollInterval = null;
-let consoleSelectedPort = null;
+// La consola del sistema es solo lectura: sin envío, macros ni archivos.
+function cxApplyMode() {
+    const system = cxKind() === 'system';
+    const section = document.getElementById('console-section');
+    section?.classList.toggle('cx-system-mode', system);
+    ['system', 'printer', 'laser', 'cnc'].forEach(mode => section?.classList.toggle(`cx-mode-${mode}`, cxModeOf() === mode));
+    const input = document.getElementById('console-input');
+    if (input) {
+        input.placeholder = t(system ? 'cxSystemReadOnly' : 'cxInputPlaceholder');
+        if (system) input.value = '';
+    }
+    cxApplyRole();
+}
+
+// ── Log ──
+function cxClassifyLine(msg) {
+    if (msg.kind) return msg.kind;
+    if (msg.type === 'command') return 'command';
+    const text = String(msg.message || '').trim();
+    if (/^(!!|error\b|\/\/\s*error|\w*\s*error:)/i.test(text)) return 'error';
+    if (/^ok\b/i.test(text)) return 'ok';
+    return 'response';
+}
+
+function cxClock(epoch) {
+    if (!epoch) return '';
+    return new Date(epoch * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
 
 function renderConsoleLog(messages) {
     const logEl = document.getElementById('console-log');
     if (!logEl) return;
-    if (!messages || !messages.length) {
-        logEl.innerHTML = `<div class="empty-state-small">${t('noSystemStats')}</div>`;
+    const clearedAt = cxState.clearedAt[consoleSelectedPort] || 0;
+    const visible = (messages || []).filter(msg => !clearedAt || (msg.time || 0) > clearedAt);
+    const emptyKey = cxKind() === 'system' ? 'cxSystemLogEmpty' : 'cxLogEmpty';
+    const signature = JSON.stringify(visible);
+    if (signature === cxState.lastLogSignature) return;
+    cxState.lastLogSignature = signature;
+    cxState.lastLogText = visible.map(msg => `${cxClock(msg.time)} ${msg.message || ''}`.trim()).join('\n');
+    if (!visible.length) {
+        logEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t(emptyKey))}</div>`;
         return;
     }
-    const wasAtBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-    logEl.innerHTML = messages.map(msg => {
-        const time = msg.time ? new Date(msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
-        const typeClass = msg.type === 'command' ? 'console-line-command' : 'console-line-response';
-        return `<div class="console-line ${typeClass}"><span class="console-line-time">${time}</span><span class="console-line-message">${escapeHtml(msg.message || '')}</span></div>`;
+    const previousTop = logEl.scrollTop;
+    logEl.innerHTML = visible.map(msg => {
+        const kind = cxClassifyLine(msg);
+        return `<div class="console-line cx-line cx-line-${kind}"><time class="cx-line-time">${cxClock(msg.time)}</time><span class="cx-line-message">${escapeHtml(msg.message || '')}</span></div>`;
     }).join('');
-    if (wasAtBottom) logEl.scrollTop = logEl.scrollHeight;
+    logEl.scrollTop = cxState.autoscroll ? logEl.scrollHeight : previousTop;
+}
+
+// Entrada de logs/nopal.log -> línea de consola.
+function cxSystemEntryToMessage(entry) {
+    const stamp = Date.parse(String(entry.time || '').replace(' ', 'T'));
+    const level = String(entry.level || '');
+    const text = `${level.padEnd(7)} ${entry.component ? `[${entry.component}] ` : ''}${entry.message || ''}`;
+    return {
+        message: text,
+        time: Number.isNaN(stamp) ? 0 : stamp / 1000,
+        kind: level === 'ERROR' || level === 'CRITICAL' ? 'error' : 'response',
+    };
+}
+
+// Primera carga: los últimos eventos. Después, solo lo nuevo desde el cursor.
+async function cxFetchSystemLog() {
+    const cursor = cxState.systemCursor;
+    const params = new URLSearchParams({ limit: String(CX_SYSTEM_LOG_LIMIT) });
+    if (cursor) { params.set('after', String(cursor.offset)); params.set('file_id', cursor.file_id); }
+    const response = await fetch(`/api/logs?${params.toString()}`);
+    if (!response.ok) throw new Error('No se pudo cargar el registro del sistema');
+    const data = await response.json();
+    const incoming = (data.entries || []).map(cxSystemEntryToMessage);
+    // Sin cursor, o si el archivo rotó/hubo hueco: lo recibido reemplaza todo.
+    const replace = !cursor || data.reset || data.gap;
+    cxState.systemEntries = (replace ? incoming : cxState.systemEntries.concat(incoming)).slice(-600);
+    cxState.systemCursor = data.cursor || null;
+    renderConsoleLog(cxState.systemEntries);
 }
 
 async function refreshConsoleLog() {
     if (!consoleSelectedPort) return;
     try {
-        const response = await fetch(`/api/console/messages?port=${consoleSelectedPort}&count=100`);
-        if (!response.ok) throw new Error('No se pudo cargar la consola');
-        const data = await response.json();
-        renderConsoleLog(data.messages || []);
+        if (cxKind() === 'system') {
+            await cxFetchSystemLog();
+        } else {
+            const response = await fetch(`/api/console/messages?${cxTargetParams()}&count=100`);
+            if (!response.ok) throw new Error('No se pudo cargar la consola');
+            const data = await response.json();
+            renderConsoleLog(data.messages || []);
+        }
     } catch (error) {
         console.error(error);
+    }
+    await cxLoadExtraMachines();
+    if (cxMachinesSignature() !== cxState.machineSignature && !document.activeElement?.closest?.('.cx-machine-list')) {
+        renderConsolePrinterPicker(consoleSelectedPort);
     }
 }
 
@@ -10426,19 +11698,286 @@ function startConsolePolling() {
     consolePollInterval = setInterval(refreshConsoleLog, 2500);
 }
 
-function loadConsoleSection() {
+async function loadConsoleSection() {
+    cxState.systemCursor = null;
+    cxState.systemEntries = [];
+    await cxLoadExtraMachines(true);
     consoleSelectedPort = renderConsolePrinterPicker(consoleSelectedPort);
+    cxApplyMode();
+    cxState.lastLogSignature = '';
     startConsolePolling();
     loadMacrosForSelectedPrinter();
+    cxLoadHistory();
+    cxLoadTemplates();
 }
 
-const consoleClearBtn = document.getElementById('console-clear-btn');
-if (consoleClearBtn) {
-    consoleClearBtn.addEventListener('click', () => {
-        const logEl = document.getElementById('console-log');
-        if (logEl) logEl.innerHTML = '';
+function cxApplyRole() {
+    const admin = cxIsAdmin();
+    // En la consola del sistema nadie envía nada: es solo lectura.
+    const canSend = admin && cxKind() !== 'system';
+    const input = document.getElementById('console-input');
+    if (input) input.disabled = !canSend;
+    ['cx-send-btn', 'cx-load-btn', 'cx-macro-new-btn', 'cx-history-clear-btn'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !canSend;
+    });
+    const loadItem = document.querySelector('#cx-menu [data-cx-action="load"]');
+    if (loadItem) loadItem.disabled = !canSend;
+    const note = document.getElementById('cx-admin-note');
+    if (note) note.hidden = admin || cxKind() === 'system';
+}
+
+// ── Popovers (menú ⋮, ajustes, historial) ──
+function cxClosePopovers(except) {
+    document.querySelectorAll('.cx-popover').forEach(pop => {
+        if (pop === except) return;
+        if (!pop.hidden) {
+            pop.hidden = true;
+            const trigger = document.querySelector(`[aria-controls="${pop.id}"]`);
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
+        }
     });
 }
+
+function cxBindPopover(buttonId, popId, onOpen) {
+    const btn = document.getElementById(buttonId);
+    const pop = document.getElementById(popId);
+    if (!btn || !pop) return;
+    btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const willOpen = pop.hidden;
+        cxClosePopovers(willOpen ? pop : null);
+        pop.hidden = !willOpen;
+        btn.setAttribute('aria-expanded', String(willOpen));
+        if (willOpen && onOpen) onOpen(pop);
+    });
+    pop.addEventListener('click', (event) => event.stopPropagation());
+}
+
+document.addEventListener('click', () => cxClosePopovers(null));
+document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const open = document.querySelector('.cx-popover:not([hidden])');
+    if (!open) return;
+    const trigger = document.querySelector(`[aria-controls="${open.id}"]`);
+    cxClosePopovers(null);
+    if (trigger) trigger.focus();
+});
+
+cxBindPopover('cx-menu-btn', 'cx-menu');
+cxBindPopover('cx-settings-btn', 'cx-settings-pop');
+cxBindPopover('cx-history-btn', 'cx-history-pop', () => { cxRenderHistory(); cxLoadHistory(); });
+
+// ── Acciones de la consola ──
+function cxClearLogView() {
+    cxState.clearedAt[consoleSelectedPort] = Date.now() / 1000;
+    cxState.lastLogSignature = '';
+    cxState.lastLogText = '';
+    const logEl = document.getElementById('console-log');
+    if (logEl) logEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('cxLogEmpty'))}</div>`;
+}
+
+async function cxCopyLog() {
+    const text = cxState.lastLogText;
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+        } else {
+            const area = document.createElement('textarea');
+            area.value = text;
+            area.setAttribute('readonly', '');
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            document.execCommand('copy');
+            area.remove();
+        }
+        showToast(t('cxCopied'));
+    } catch (error) {
+        showToast(t('cxCopyFailed'), 'error');
+    }
+}
+
+async function cxSaveLog() {
+    if (!consoleSelectedPort) return;
+    try {
+        if (cxKind() === 'system') {
+            // El registro del sistema ya está en pantalla: se guarda lo que se ve.
+            const blob = new Blob([cxState.lastLogText || ''], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `consola-sistema-${new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19)}.log`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return;
+        }
+        const response = await fetch(`/api/console/log/export?${cxTargetParams()}&count=500`);
+        if (!response.ok) {
+            let data = null;
+            try { data = await response.json(); } catch (error) { data = null; }
+            throw new Error(cxDetail(data, t('cxSaveFailed')));
+        }
+        const blob = await response.blob();
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+        const filename = match ? decodeURIComponent(match[1]) : `consola-${cxKind() === 'marlin' ? 'marlin' : consoleSelectedPort}.log`;
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+        showToast(error.message || t('cxSaveFailed'), 'error');
+    }
+}
+
+async function cxRunFile(file) {
+    if (!file || !consoleSelectedPort || cxKind() === 'system') return;
+    const formData = new FormData();
+    cxTargetForm(formData);
+    formData.append('file', file);
+    try {
+        const data = await cxRequest('/api/console/run-file', { method: 'POST', body: formData }, t('cxFileFailed'));
+        showToast(cxFormat(t('cxFileSent'), { sent: data.sent ?? 0, skipped: data.skipped ?? 0 }));
+        refreshConsoleLog();
+    } catch (error) {
+        appAlert(error.message || t('cxFileFailed'), '', 'danger');
+    }
+}
+
+// ── Historial de comandos ──
+async function cxLoadHistory() {
+    if (!consoleSelectedPort || cxKind() === 'system') { cxState.history = []; cxRenderHistory(); return; }
+    try {
+        const data = await cxRequest(`/api/console/history?${cxTargetParams()}&limit=50`);
+        cxState.history = Array.isArray(data.history) ? data.history : [];
+    } catch (error) {
+        cxState.history = [];
+    }
+    cxState.histIdx = -1;
+    cxRenderHistory();
+}
+
+function cxRenderHistory() {
+    const list = document.getElementById('cx-history-list');
+    if (!list) return;
+    if (!cxState.history.length) {
+        list.innerHTML = `<li class="cx-history-empty">${escapeHtml(t('cxHistoryEmpty'))}</li>`;
+        return;
+    }
+    list.innerHTML = cxState.history.map(cmd => `<li><button type="button" class="cx-history-item" data-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button></li>`).join('');
+    list.querySelectorAll('.cx-history-item').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const input = document.getElementById('console-input');
+            if (input) { input.value = btn.dataset.cmd; input.focus(); }
+            cxClosePopovers(null);
+        });
+    });
+}
+
+async function cxClearHistory() {
+    if (!consoleSelectedPort || cxKind() === 'system') return;
+    try {
+        await cxRequest(`/api/console/history?${cxTargetParams()}`, { method: 'DELETE' });
+        cxState.history = [];
+        cxState.histIdx = -1;
+        cxRenderHistory();
+        showToast(t('cxHistoryCleared'));
+    } catch (error) {
+        showToast(error.message, 'error');
+    }
+}
+
+async function cxSendCommand(command) {
+    if (!command || !consoleSelectedPort || cxKind() === 'system') return false;
+    try {
+        const formData = new FormData();
+        cxTargetForm(formData);
+        formData.append('command', command);
+        await cxRequest('/api/console/command', { method: 'POST', body: formData }, t('cxCommandFailed'));
+        refreshConsoleLog();
+        cxLoadHistory();
+        return true;
+    } catch (error) {
+        showToast(error.message || t('cxCommandFailed'), 'error');
+        return false;
+    }
+}
+
+(function cxBindConsoleControls() {
+    document.getElementById('console-clear-btn')?.addEventListener('click', cxClearLogView);
+    document.getElementById('cx-copy-btn')?.addEventListener('click', cxCopyLog);
+    document.getElementById('cx-save-btn')?.addEventListener('click', cxSaveLog);
+    document.getElementById('cx-history-clear-btn')?.addEventListener('click', cxClearHistory);
+
+    const fileInput = document.getElementById('cx-file-input');
+    document.getElementById('cx-load-btn')?.addEventListener('click', () => fileInput?.click());
+    fileInput?.addEventListener('change', () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        cxRunFile(file);
+    });
+
+    const input = document.getElementById('console-input');
+    document.getElementById('cx-input-clear-btn')?.addEventListener('click', () => {
+        if (input) { input.value = ''; input.focus(); }
+        cxState.histIdx = -1;
+    });
+
+    document.querySelectorAll('#cx-menu [data-cx-action]').forEach(item => {
+        item.addEventListener('click', () => {
+            const action = item.dataset.cxAction;
+            cxClosePopovers(null);
+            if (action === 'save') cxSaveLog();
+            else if (action === 'copy') cxCopyLog();
+            else if (action === 'clear') cxClearLogView();
+            else if (action === 'load') fileInput?.click();
+        });
+    });
+
+    const autoscroll = document.getElementById('cx-autoscroll');
+    try {
+        if (localStorage.getItem('cxAutoscroll') === '0') cxState.autoscroll = false;
+    } catch (error) { /* sin storage */ }
+    if (autoscroll) {
+        autoscroll.setAttribute('aria-checked', String(cxState.autoscroll));
+        autoscroll.addEventListener('click', () => {
+            cxState.autoscroll = !cxState.autoscroll;
+            autoscroll.setAttribute('aria-checked', String(cxState.autoscroll));
+            try { localStorage.setItem('cxAutoscroll', cxState.autoscroll ? '1' : '0'); } catch (error) { /* sin storage */ }
+            if (cxState.autoscroll) {
+                const logEl = document.getElementById('console-log');
+                if (logEl) logEl.scrollTop = logEl.scrollHeight;
+            }
+        });
+    }
+
+    // Navegación del historial con ↑/↓ en el input.
+    input?.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        const history = cxState.history;
+        if (!history.length) return;
+        event.preventDefault();
+        if (event.key === 'ArrowUp') {
+            if (cxState.histIdx === -1) cxState.draft = input.value;
+            if (cxState.histIdx < history.length - 1) cxState.histIdx += 1;
+            input.value = history[cxState.histIdx];
+        } else {
+            if (cxState.histIdx === -1) return;
+            cxState.histIdx -= 1;
+            input.value = cxState.histIdx === -1 ? cxState.draft : history[cxState.histIdx];
+        }
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+    });
+})();
 
 // ── Selector de tamaño de texto para las consolas (solo afecta el log) ──
 function applyConsoleFontSize(targetId, size) {
@@ -10468,23 +12007,44 @@ const consoleInputForm = document.getElementById('console-input-form');
 if (consoleInputForm) {
     consoleInputForm.addEventListener('submit', async (event) => {
         event.preventDefault();
+        if (!cxIsAdmin()) return;
         const input = document.getElementById('console-input');
         const command = input?.value.trim();
-        if (!command || !consoleSelectedPort) return;
+        if (!command || !consoleSelectedPort || cxKind() === 'system') return;
         input.value = '';
-        try {
-            const formData = new FormData();
-            formData.append('port', consoleSelectedPort);
-            formData.append('command', command);
-            const response = await fetch('/api/console/command', { method: 'POST', body: formData });
-            if (!response.ok) throw new Error('No se pudo enviar el comando');
-            refreshConsoleLog();
-        } catch (error) {
-            console.error(error);
-        }
+        cxState.histIdx = -1;
+        cxState.draft = '';
+        const ok = await cxSendCommand(command);
+        if (!ok && input && !input.value) input.value = command;
     });
 }
 
+// ── Macros, plantillas y ayuda ──
+function cxSetTab(tab, focus = false) {
+    cxState.tab = tab;
+    document.querySelectorAll('.cx-tab').forEach(btn => {
+        const active = btn.dataset.cxTab === tab;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+        btn.tabIndex = active ? 0 : -1;
+        if (active && focus) btn.focus();
+    });
+    document.querySelectorAll('.cx-side .cx-panel').forEach(panel => {
+        panel.hidden = panel.id !== `cx-panel-${tab}`;
+    });
+}
+
+document.querySelectorAll('.cx-tab').forEach((btn, index, all) => {
+    btn.addEventListener('click', () => cxSetTab(btn.dataset.cxTab));
+    btn.addEventListener('keydown', (event) => {
+        let next = null;
+        if (event.key === 'ArrowRight') next = all[(index + 1) % all.length];
+        else if (event.key === 'ArrowLeft') next = all[(index - 1 + all.length) % all.length];
+        else if (event.key === 'Home') next = all[0];
+        else if (event.key === 'End') next = all[all.length - 1];
+        if (next) { event.preventDefault(); cxSetTab(next.dataset.cxTab, true); }
+    });
+});
 function macroLabel(name) {
     return name.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
@@ -10521,61 +12081,424 @@ function macroAutoDescription(name) {
     return t('macroNoDescription');
 }
 
-function renderMacrosGrid(macros) {
+function cxMacroEntries() {
+    const klipper = (cxState.klipperMacros || []).map(macro => ({
+        kind: 'klipper',
+        key: `k:${macro.name}`,
+        name: macroLabel(macro.name),
+        rawName: macro.name,
+        description: macro.description || macroAutoDescription(macro.name),
+        icon: 'bolt',
+    }));
+    const custom = (cxState.customMacros || []).map(macro => ({
+        kind: 'custom',
+        key: `c:${macro.id}`,
+        id: macro.id,
+        name: macro.name,
+        description: macro.description || '',
+        icon: macro.icon || 'bolt',
+        raw: macro,
+    }));
+    return [...custom, ...klipper];
+}
+
+function renderMacrosGrid() {
     const gridEl = document.getElementById('macros-grid');
     if (!gridEl) return;
-    if (!macros || !macros.length) {
-        gridEl.innerHTML = `<div class="empty-state">${t('noMacros')}</div>`;
+    const query = (document.getElementById('cx-macro-search')?.value || '').trim().toLowerCase();
+    const all = cxMacroEntries();
+    const entries = query ? all.filter(e => `${e.name} ${e.description}`.toLowerCase().includes(query)) : all;
+    if (!all.length) {
+        gridEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('noMacros'))}</div>`;
         return;
     }
-    gridEl.innerHTML = macros.map(macro => `
-        <button type="button" class="macro-btn" data-macro="${escapeHtml(macro.name)}">
-            <span class="macro-btn-face">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                <span>${macroLabel(macro.name)}</span>
-            </span>
-            <span class="macro-btn-description">${escapeHtml(macro.description || macroAutoDescription(macro.name))}</span>
-        </button>
+    if (!entries.length) {
+        gridEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('cxMacroNoResults'))}</div>`;
+        return;
+    }
+    const admin = cxIsAdmin();
+    gridEl.innerHTML = entries.map(entry => `
+        <div class="cx-macro" data-key="${escapeHtml(entry.key)}">
+            <button type="button" class="cx-macro-run macro-btn-reset" data-key="${escapeHtml(entry.key)}"${admin ? '' : ' disabled'}>
+                <span class="cx-macro-icon">${cxIcon(entry.icon)}</span>
+                <span class="cx-macro-text">
+                    <strong>${escapeHtml(entry.name)}${entry.kind === 'custom' ? `<em class="cx-badge">${escapeHtml(t('cxMacroCustom'))}</em>` : ''}</strong>
+                    <small>${escapeHtml(entry.description)}</small>
+                </span>
+            </button>
+            ${entry.kind === 'custom' && admin ? `
+                <button type="button" class="cx-icon-btn cx-macro-edit" data-id="${escapeHtml(entry.id)}" aria-label="${escapeHtml(t('cxMacroEdit'))}" title="${escapeHtml(t('cxMacroEdit'))}">
+                    <svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+                </button>
+                <button type="button" class="cx-icon-btn cx-macro-delete" data-id="${escapeHtml(entry.id)}" aria-label="${escapeHtml(t('cxMacroDelete'))}" title="${escapeHtml(t('cxMacroDelete'))}">
+                    <svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg>
+                </button>` : ''}
+        </div>
     `).join('');
 
-    gridEl.querySelectorAll('.macro-btn').forEach(btn => {
-        btn.addEventListener('click', async () => {
-            if (!consoleSelectedPort) return;
-            btn.disabled = true;
-            btn.classList.add('running');
-            try {
-                const formData = new FormData();
-                formData.append('port', consoleSelectedPort);
-                formData.append('macro', btn.dataset.macro);
-                const response = await fetch('/api/macros/run', { method: 'POST', body: formData });
-                if (!response.ok) throw new Error('No se pudo ejecutar el macro');
-            } catch (error) {
-                console.error(error);
-                appAlert(error.message || 'No se pudo ejecutar el macro.', '', 'danger');
-            } finally {
-                btn.disabled = false;
-                btn.classList.remove('running');
-            }
-        });
+    const byKey = new Map(entries.map(e => [e.key, e]));
+    gridEl.querySelectorAll('.cx-macro-run').forEach(btn => {
+        btn.addEventListener('click', () => cxRunMacro(byKey.get(btn.dataset.key), btn));
     });
+    gridEl.querySelectorAll('.cx-macro-edit').forEach(btn => {
+        btn.addEventListener('click', () => cxOpenMacroDialog(cxState.customMacros.find(m => m.id === btn.dataset.id)));
+    });
+    gridEl.querySelectorAll('.cx-macro-delete').forEach(btn => {
+        btn.addEventListener('click', () => cxDeleteMacro(cxState.customMacros.find(m => m.id === btn.dataset.id)));
+    });
+}
+
+async function cxRunMacro(entry, btn) {
+    if (!entry || !consoleSelectedPort || cxKind() === 'system') return;
+    btn.disabled = true;
+    btn.classList.add('running');
+    try {
+        if (entry.kind === 'custom') {
+            await cxRequest(`/api/console/macros/${encodeURIComponent(entry.id)}/run`, cxJsonOptions('POST', cxTargetBody()), t('cxMacroRunFailed'));
+        } else {
+            const formData = new FormData();
+            cxTargetForm(formData);
+            formData.append('macro', entry.rawName);
+            await cxRequest('/api/macros/run', { method: 'POST', body: formData }, t('cxMacroRunFailed'));
+        }
+        refreshConsoleLog();
+    } catch (error) {
+        console.error(error);
+        appAlert(error.message || t('cxMacroRunFailed'), '', 'danger');
+    } finally {
+        btn.disabled = !cxIsAdmin();
+        btn.classList.remove('running');
+    }
 }
 
 async function loadMacrosForSelectedPrinter() {
     const gridEl = document.getElementById('macros-grid');
     if (!consoleSelectedPort) {
-        if (gridEl) gridEl.innerHTML = `<div class="empty-state">${t('noPrintersFound')}</div>`;
+        if (gridEl) gridEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('noPrintersFound'))}</div>`;
         return;
     }
+    // Los macros de la máquina (Moonraker) solo existen en Klipper; las propias
+    // y las plantillas sirven para cualquier máquina que reciba G-code.
+    const [klipper, custom] = await Promise.all([
+        cxKind() === 'klipper'
+            ? cxRequest(`/api/macros?port=${consoleSelectedPort}`).catch(error => { console.error(error); return { macros: [] }; })
+            : Promise.resolve({ macros: [] }),
+        cxScope() ? cxRequest(`/api/console/macros${cxScopeQuery()}`).catch(() => ({ macros: [] })) : Promise.resolve({ macros: [] }),
+    ]);
+    cxState.klipperMacros = klipper.macros || [];
+    cxState.customMacros = custom.macros || [];
+    renderMacrosGrid();
+}
+
+document.getElementById('cx-macro-search')?.addEventListener('input', renderMacrosGrid);
+
+// ── Editor de macros personalizadas ──
+// ── Comandos frecuentes (pastillas del editor de macros) ──
+// Cada pastilla agrega el comando al editor y dice para qué sirve. Los textos
+// van en español e inglés aquí mismo; los demás idiomas usan el inglés.
+const CX_GROUP_LABELS = {
+    move: { es: 'Movimiento', en: 'Movement' },
+    temp: { es: 'Temperatura', en: 'Temperature' },
+    extrude: { es: 'Extrusor y ventilador', en: 'Extruder and fan' },
+    info: { es: 'Información', en: 'Information' },
+    level: { es: 'Nivelación', en: 'Bed leveling' },
+    firmware: { es: 'Firmware', en: 'Firmware' },
+    tool: { es: 'Láser / husillo', en: 'Laser / spindle' },
+    state: { es: 'Estado y ajustes', en: 'Status and settings' },
+};
+
+const CX_COMMANDS = {
+    printer: [
+        { g: 'move', cmd: 'G28', es: 'Ir a origen (home) en todos los ejes', en: 'Home all axes' },
+        { g: 'move', cmd: 'G28 X Y', es: 'Ir a origen solo en X e Y', en: 'Home X and Y only' },
+        { g: 'move', cmd: 'G28 Z', es: 'Ir a origen solo en Z', en: 'Home Z only' },
+        { g: 'move', cmd: 'G90', es: 'Coordenadas absolutas: X10 es la posición 10', en: 'Absolute coordinates: X10 means position 10' },
+        { g: 'move', cmd: 'G91', es: 'Coordenadas relativas: X10 se mueve 10 desde donde está', en: 'Relative coordinates: X10 moves 10 from here' },
+        { g: 'move', cmd: 'G1 X10 Y10 F3000', es: 'Mover a X10 Y10 (F es la velocidad en mm/min)', en: 'Move to X10 Y10 (F is speed in mm/min)' },
+        { g: 'move', cmd: 'G1 Z10 F600', es: 'Mover el eje Z a 10 mm', en: 'Move the Z axis to 10 mm' },
+        { g: 'move', cmd: 'G4 P1000', es: 'Esperar 1 segundo (P en milisegundos)', en: 'Wait 1 second (P in milliseconds)' },
+        { g: 'move', cmd: 'M84', es: 'Apagar los motores (se pueden mover a mano)', en: 'Disable motors (can be moved by hand)' },
+        { g: 'temp', cmd: 'M104 S200', es: 'Hotend a 200 °C, sin esperar', en: 'Hotend to 200 °C, without waiting' },
+        { g: 'temp', cmd: 'M109 S200', es: 'Hotend a 200 °C y esperar a que llegue', en: 'Hotend to 200 °C and wait' },
+        { g: 'temp', cmd: 'M140 S60', es: 'Cama a 60 °C, sin esperar', en: 'Bed to 60 °C, without waiting' },
+        { g: 'temp', cmd: 'M190 S60', es: 'Cama a 60 °C y esperar a que llegue', en: 'Bed to 60 °C and wait' },
+        { g: 'temp', cmd: 'M104 S0', es: 'Apagar el hotend', en: 'Turn the hotend off' },
+        { g: 'temp', cmd: 'M140 S0', es: 'Apagar la cama', en: 'Turn the bed off' },
+        { g: 'extrude', cmd: 'G1 E10 F300', es: 'Extruir 10 mm de filamento', en: 'Extrude 10 mm of filament' },
+        { g: 'extrude', cmd: 'G1 E-10 F300', es: 'Retraer 10 mm de filamento', en: 'Retract 10 mm of filament' },
+        { g: 'extrude', cmd: 'G92 E0', es: 'Poner el contador del extrusor en cero', en: 'Reset the extruder position to zero' },
+        { g: 'extrude', cmd: 'M83', es: 'Extrusor en modo relativo', en: 'Extruder in relative mode' },
+        { g: 'extrude', cmd: 'M106 S255', es: 'Ventilador de pieza al 100 %', en: 'Part fan at 100%' },
+        { g: 'extrude', cmd: 'M107', es: 'Apagar el ventilador de pieza', en: 'Turn the part fan off' },
+        { g: 'extrude', cmd: 'M220 S100', es: 'Velocidad de impresión al 100 %', en: 'Print speed at 100%' },
+        { g: 'extrude', cmd: 'M221 S100', es: 'Flujo de material al 100 %', en: 'Flow rate at 100%' },
+        { g: 'info', cmd: 'M114', es: 'Ver la posición actual', en: 'Show the current position' },
+        { g: 'info', cmd: 'M105', es: 'Ver las temperaturas', en: 'Show temperatures' },
+        { g: 'info', cmd: 'M115', es: 'Ver información y capacidades del firmware', en: 'Show firmware info and capabilities' },
+        { g: 'info', cmd: 'M117 Hola', es: 'Mostrar un mensaje en la pantalla de la impresora', en: 'Show a message on the printer screen' },
+        { g: 'info', cmd: 'M300 S440 P200', es: 'Hacer sonar un pitido', en: 'Play a beep' },
+    ],
+    klipper: [
+        { g: 'level', cmd: 'BED_MESH_CALIBRATE', es: 'Medir la cama y guardar la malla de nivelación', en: 'Probe the bed and build the mesh' },
+        { g: 'firmware', cmd: 'FIRMWARE_RESTART', es: 'Reiniciar el firmware (tras un error)', en: 'Restart the firmware (after an error)' },
+        { g: 'firmware', cmd: 'RESTART', es: 'Reiniciar el servicio de Klipper', en: 'Restart the Klipper service' },
+        { g: 'firmware', cmd: 'SAVE_CONFIG', es: 'Guardar la calibración y reiniciar', en: 'Save calibration and restart' },
+        { g: 'temp', cmd: 'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=200', es: 'Hotend a 200 °C (comando de Klipper)', en: 'Hotend to 200 °C (Klipper command)' },
+    ],
+    marlin: [
+        { g: 'level', cmd: 'G29', es: 'Nivelar la cama (malla automática)', en: 'Auto bed leveling (mesh)' },
+        { g: 'firmware', cmd: 'M503', es: 'Ver los ajustes guardados en la placa', en: 'Show the settings stored on the board' },
+        { g: 'firmware', cmd: 'M500', es: 'Guardar los ajustes actuales en la placa', en: 'Save the current settings to the board' },
+    ],
+    grbl: [
+        { g: 'move', cmd: '$H', es: 'Ir a origen (home), si la máquina tiene finales de carrera', en: 'Home, if the machine has limit switches' },
+        { g: 'move', cmd: 'G0 X0 Y0', es: 'Mover rápido a X0 Y0, sin cortar', en: 'Rapid move to X0 Y0, no cutting' },
+        { g: 'move', cmd: 'G1 X10 F1000', es: 'Mover en línea recta a X10 (F es la velocidad en mm/min)', en: 'Straight move to X10 (F is speed in mm/min)' },
+        { g: 'move', cmd: '$J=G91 X10 F1000', es: 'Mover 10 mm en X desde donde está (jog)', en: 'Jog 10 mm in X from here' },
+        { g: 'move', cmd: 'G90', es: 'Coordenadas absolutas: X10 es la posición 10', en: 'Absolute coordinates: X10 means position 10' },
+        { g: 'move', cmd: 'G91', es: 'Coordenadas relativas: X10 se mueve 10 desde donde está', en: 'Relative coordinates: X10 moves 10 from here' },
+        { g: 'move', cmd: 'G92 X0 Y0', es: 'Declarar la posición actual como el cero de trabajo', en: 'Set the current position as work zero' },
+        { g: 'move', cmd: 'G21', es: 'Unidades en milímetros', en: 'Units in millimeters' },
+        { g: 'move', cmd: 'G20', es: 'Unidades en pulgadas', en: 'Units in inches' },
+        { g: 'move', cmd: 'G4 P1', es: 'Esperar 1 segundo', en: 'Wait 1 second' },
+        { g: 'tool', cmd: 'M3 S1000', es: 'Encender láser/husillo con potencia S1000 (¡con cuidado!)', en: 'Turn laser/spindle on at power S1000 (careful!)' },
+        { g: 'tool', cmd: 'M4 S1000', es: 'Láser en modo dinámico: la potencia sigue la velocidad (¡con cuidado!)', en: 'Laser dynamic mode: power follows speed (careful!)' },
+        { g: 'tool', cmd: 'M5', es: 'Apagar el láser/husillo', en: 'Turn the laser/spindle off' },
+        { g: 'tool', cmd: 'M8', es: 'Encender el aire / refrigeración', en: 'Turn air assist / coolant on' },
+        { g: 'tool', cmd: 'M9', es: 'Apagar el aire / refrigeración', en: 'Turn air assist / coolant off' },
+        { g: 'state', cmd: '?', es: 'Ver el estado actual de la máquina', en: 'Show the current machine status' },
+        { g: 'state', cmd: '$X', es: 'Desbloquear una alarma', en: 'Unlock after an alarm' },
+        { g: 'state', cmd: '$$', es: 'Ver los ajustes de la placa', en: 'Show the board settings' },
+        { g: 'state', cmd: '$#', es: 'Ver los orígenes guardados', en: 'Show the stored work offsets' },
+        { g: 'state', cmd: '$G', es: 'Ver el modo activo del intérprete', en: 'Show the active parser state' },
+        { g: 'state', cmd: '$I', es: 'Ver la versión del firmware', en: 'Show the firmware version' },
+        { g: 'state', cmd: '$32=1', es: 'Activar el modo láser (cambia un ajuste de la placa)', en: 'Enable laser mode (changes a board setting)' },
+        { g: 'state', cmd: '$32=0', es: 'Volver al modo CNC (cambia un ajuste de la placa)', en: 'Back to CNC mode (changes a board setting)' },
+    ],
+};
+
+function cxCommandSetFor(kind) {
+    if (kind === 'laser' || kind === 'cnc') return CX_COMMANDS.grbl;
+    return CX_COMMANDS.printer.concat(kind === 'marlin' ? CX_COMMANDS.marlin : CX_COMMANDS.klipper);
+}
+
+function cxRenderCommandChips() {
+    const holder = document.getElementById('cx-macro-chips');
+    if (!holder) return;
+    const lang = (typeof currentLanguage !== 'undefined' && currentLanguage === 'es') ? 'es' : 'en';
+    const groups = {};
+    cxCommandSetFor(cxKind()).forEach(item => { (groups[item.g] = groups[item.g] || []).push(item); });
+    holder.innerHTML = Object.keys(groups).map(group => `
+        <div class="cx-chip-group">
+            <span class="cx-chip-group-title">${escapeHtml(CX_GROUP_LABELS[group][lang])}</span>
+            <div class="cx-chip-row">${groups[group].map(item => `
+                <button type="button" class="cx-cmd-chip" data-cmd="${escapeHtml(item.cmd)}" title="${escapeHtml(item[lang])}">
+                    <code>${escapeHtml(item.cmd)}</code><span>${escapeHtml(item[lang])}</span>
+                </button>`).join('')}
+            </div>
+        </div>`).join('');
+}
+
+document.getElementById('cx-macro-chips')?.addEventListener('click', event => {
+    const chip = event.target.closest('.cx-cmd-chip');
+    if (!chip) return;
+    const area = document.getElementById('cx-macro-commands');
+    if (!area) return;
+    const prefix = area.value && !area.value.endsWith('\n') ? '\n' : '';
+    area.value += `${prefix}${chip.dataset.cmd}\n`;
+    area.focus();
+    area.scrollTop = area.scrollHeight;
+});
+
+function cxOpenMacroDialog(macro) {
+    const dialog = document.getElementById('cx-macro-dialog');
+    if (!dialog || typeof dialog.showModal !== 'function') return;
+    cxState.editingMacroId = macro ? macro.id : null;
+    document.getElementById('cx-macro-dialog-title').textContent = t(macro ? 'cxEditorEditTitle' : 'cxEditorNewTitle');
+    document.getElementById('cx-macro-name').value = macro?.name || '';
+    document.getElementById('cx-macro-desc').value = macro?.description || '';
+    document.getElementById('cx-macro-commands').value = (macro?.commands || []).join('\n');
+    const selected = macro?.icon && CX_ICONS[macro.icon] ? macro.icon : 'bolt';
+    document.getElementById('cx-macro-icons').innerHTML = Object.keys(CX_ICONS).map(slug => `
+        <label class="cx-icon-option" title="${escapeHtml(t(CX_ICON_LABEL_KEYS[slug]))}">
+            <input type="radio" name="cx-macro-icon" value="${slug}"${slug === selected ? ' checked' : ''}>
+            <span aria-hidden="true">${cxIcon(slug)}</span>
+            <span class="cx-sr">${escapeHtml(t(CX_ICON_LABEL_KEYS[slug]))}</span>
+        </label>`).join('');
+    const error = document.getElementById('cx-macro-error');
+    error.hidden = true;
+    error.textContent = '';
+    const scopes = macro?.scopes?.length ? macro.scopes : [cxScope() || 'printer'];
+    document.querySelectorAll('input[name="cx-macro-scope"]').forEach(box => { box.checked = scopes.includes(box.value); });
+    cxRenderCommandChips();
+    dialog.showModal();
+    document.getElementById('cx-macro-name').focus();
+}
+
+document.getElementById('cx-macro-new-btn')?.addEventListener('click', () => cxOpenMacroDialog(null));
+document.getElementById('cx-macro-cancel')?.addEventListener('click', () => document.getElementById('cx-macro-dialog')?.close());
+document.getElementById('cx-macro-form')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const errorEl = document.getElementById('cx-macro-error');
+    const body = {
+        name: document.getElementById('cx-macro-name').value.trim(),
+        description: document.getElementById('cx-macro-desc').value.trim(),
+        icon: document.querySelector('input[name="cx-macro-icon"]:checked')?.value || 'bolt',
+        commands: document.getElementById('cx-macro-commands').value.split('\n').map(line => line.trim()).filter(Boolean),
+        scopes: Array.from(document.querySelectorAll('input[name="cx-macro-scope"]:checked')).map(box => box.value),
+    };
+    const saveBtn = document.getElementById('cx-macro-save');
+    saveBtn.disabled = true;
     try {
-        const response = await fetch(`/api/macros?port=${consoleSelectedPort}`);
-        if (!response.ok) throw new Error('No se pudo cargar los macros');
-        const data = await response.json();
-        renderMacrosGrid(data.macros || []);
+        const id = cxState.editingMacroId;
+        await cxRequest(id ? `/api/console/macros/${encodeURIComponent(id)}` : '/api/console/macros', cxJsonOptions(id ? 'PUT' : 'POST', body), t('cxSaveError'));
+        document.getElementById('cx-macro-dialog').close();
+        showToast(t('cxSaved'));
+        loadMacrosForSelectedPrinter();
     } catch (error) {
-        console.error(error);
-        if (gridEl) gridEl.innerHTML = `<div class="empty-state">${t('noMacros')}</div>`;
+        errorEl.textContent = error.message || t('cxSaveError');
+        errorEl.hidden = false;
+    } finally {
+        saveBtn.disabled = false;
+    }
+});
+
+async function cxDeleteMacro(macro) {
+    if (!macro) return;
+    const confirmed = await appConfirm(cxFormat(t('cxMacroDeleteConfirm'), { name: macro.name }), t('cxMacroDelete'), 'danger');
+    if (!confirmed) return;
+    try {
+        await cxRequest(`/api/console/macros/${encodeURIComponent(macro.id)}`, { method: 'DELETE' }, t('cxSaveError'));
+        showToast(t('cxMacroDeleted'));
+        loadMacrosForSelectedPrinter();
+    } catch (error) {
+        appAlert(error.message, '', 'danger');
     }
 }
+
+// ── Plantillas ──
+async function cxLoadTemplates() {
+    const list = document.getElementById('cx-template-list');
+    if (!list) return;
+    try {
+        const data = cxScope() ? await cxRequest(`/api/console/templates${cxScopeQuery()}`) : { templates: [] };
+        cxState.templates = data.templates || [];
+    } catch (error) {
+        cxState.templates = [];
+    }
+    cxRenderTemplates();
+}
+
+function cxRenderTemplates() {
+    const list = document.getElementById('cx-template-list');
+    if (!list) return;
+    if (!cxState.templates.length) {
+        list.innerHTML = `<div class="empty-state-small">${escapeHtml(t('cxTemplatesEmpty'))}</div>`;
+        return;
+    }
+    const admin = cxIsAdmin();
+    list.innerHTML = cxState.templates.map(tpl => {
+        const open = cxState.openTemplate === tpl.id;
+        const idAttr = escapeHtml(tpl.id);
+        const fields = (tpl.params || []).map(param => {
+            const isNumber = param.type === 'number';
+            const fieldId = `cx-tpl-${idAttr}-${escapeHtml(param.key)}`;
+            return `
+                <label class="cx-field" for="${fieldId}">
+                    <span>${escapeHtml(param.label || param.key)}${param.unit ? ` <small>(${escapeHtml(param.unit)})</small>` : ''}</span>
+                    <input id="${fieldId}" data-key="${escapeHtml(param.key)}" data-type="${isNumber ? 'number' : 'text'}"
+                        type="${isNumber ? 'number' : 'text'}" ${isNumber ? 'step="any" inputmode="decimal"' : ''}
+                        ${param.min != null ? `min="${escapeHtml(param.min)}"` : ''} ${param.max != null ? `max="${escapeHtml(param.max)}"` : ''}
+                        value="${param.default != null ? escapeHtml(param.default) : ''}" required>
+                </label>`;
+        }).join('');
+        return `
+            <div class="cx-template${open ? ' open' : ''}" data-id="${idAttr}">
+                <div class="cx-template-head">
+                    <button type="button" class="cx-template-toggle" aria-expanded="${open}" aria-controls="cx-tpl-body-${idAttr}">
+                        <span class="cx-macro-icon">${cxIcon(tpl.icon)}</span>
+                        <span class="cx-macro-text"><strong>${escapeHtml(tpl.name)}</strong><small>${escapeHtml(tpl.subtitle || '')}</small></span>
+                        <svg class="cx-ico cx-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+                    </button>
+                    ${!tpl.builtin && admin ? `<button type="button" class="cx-icon-btn cx-template-delete" aria-label="${escapeHtml(t('cxTemplateDelete'))}" title="${escapeHtml(t('cxTemplateDelete'))}"><svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/></svg></button>` : ''}
+                </div>
+                <form class="cx-template-body" id="cx-tpl-body-${idAttr}"${open ? '' : ' hidden'}>
+                    <div class="cx-template-fields">${fields}</div>
+                    <p class="cx-form-error" role="alert" hidden></p>
+                    <button type="submit" class="cx-primary-btn"${admin ? '' : ' disabled'}>
+                        <svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+                        <span>${escapeHtml(t('cxTemplateSend'))}</span>
+                    </button>
+                </form>
+            </div>`;
+    }).join('');
+
+    list.querySelectorAll('.cx-template').forEach(card => {
+        const id = card.dataset.id;
+        const toggle = card.querySelector('.cx-template-toggle');
+        const body = card.querySelector('.cx-template-body');
+        toggle.addEventListener('click', () => {
+            const willOpen = body.hidden;
+            list.querySelectorAll('.cx-template').forEach(other => {
+                const isThis = other === card;
+                other.classList.toggle('open', isThis && willOpen);
+                other.querySelector('.cx-template-body').hidden = !(isThis && willOpen);
+                other.querySelector('.cx-template-toggle').setAttribute('aria-expanded', String(isThis && willOpen));
+            });
+            cxState.openTemplate = willOpen ? id : null;
+        });
+        card.querySelector('.cx-template-delete')?.addEventListener('click', () => cxDeleteTemplate(id));
+        body.addEventListener('submit', (event) => {
+            event.preventDefault();
+            cxRunTemplate(id, body);
+        });
+    });
+}
+
+async function cxRunTemplate(id, form) {
+    if (!consoleSelectedPort || cxKind() === 'system') return;
+    const errorEl = form.querySelector('.cx-form-error');
+    const submit = form.querySelector('button[type="submit"]');
+    const params = {};
+    form.querySelectorAll('input[data-key]').forEach(input => {
+        params[input.dataset.key] = input.dataset.type === 'number' ? Number(input.value) : input.value;
+    });
+    errorEl.hidden = true;
+    submit.disabled = true;
+    try {
+        const data = await cxRequest(`/api/console/templates/${encodeURIComponent(id)}/run`, cxJsonOptions('POST', cxTargetBody({ params })), t('cxTemplateFailed'));
+        showToast(cxFormat(t('cxTemplateSent'), { sent: data.sent ?? 0 }));
+        refreshConsoleLog();
+    } catch (error) {
+        errorEl.textContent = error.message || t('cxTemplateFailed');
+        errorEl.hidden = false;
+    } finally {
+        submit.disabled = !cxIsAdmin();
+    }
+}
+
+async function cxDeleteTemplate(id) {
+    const tpl = cxState.templates.find(item => item.id === id);
+    if (!tpl) return;
+    const confirmed = await appConfirm(cxFormat(t('cxTemplateDeleteConfirm'), { name: tpl.name }), t('cxTemplateDelete'), 'danger');
+    if (!confirmed) return;
+    try {
+        await cxRequest(`/api/console/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }, t('cxSaveError'));
+        if (cxState.openTemplate === id) cxState.openTemplate = null;
+        cxLoadTemplates();
+    } catch (error) {
+        appAlert(error.message, '', 'danger');
+    }
+}
+
+window.addEventListener('nopal:language-changed', () => {
+    if (document.getElementById('console-section')?.style.display === 'none') return;
+    cxState.machineSignature = '';
+    renderConsolePrinterPicker(consoleSelectedPort);
+    renderMacrosGrid();
+    cxRenderTemplates();
+    cxRenderHistory();
+});
 
 // ── Generic in-app confirm modal (reemplaza confirm() nativo) ──
 const APP_DIALOG_ICONS = {
@@ -12136,7 +14059,7 @@ function renderLaserStatus(data) {
     if (jobSpeedEl) jobSpeedEl.textContent = hasFeedSpeed ? `${data.feed} mm/min` : '—';
     const jobPowerEl = document.getElementById('laser-job-power');
     if (jobPowerEl) jobPowerEl.textContent = hasFeedSpeed ? `${powerPercent}%` : '—';
-    updateLaserBedMapPosition(data.x, data.y, (data.state || '').toLowerCase() === 'run');
+    updateLaserBedMapPosition(data.x, data.y);
 }
 
 async function refreshLaserStatus() {
@@ -12220,7 +14143,9 @@ function renderLaserJob(job, jobHost) {
     const isManagedJob = job?.source === 'stream' || job?.source === 'sd';
     const state = isManagedJob ? (job?.state || 'idle') : 'idle';
     const isActive = state === 'running' || state === 'paused';
-    const isTerminal = state === 'completed' || state === 'error' || state === 'cancelled';
+    // 'incomplete': se perdió la comunicación a medias y el resultado no se
+    // puede confirmar. No es activo (ya no se puede seguir) ni completado.
+    const isTerminal = state === 'completed' || state === 'error' || state === 'cancelled' || state === 'incomplete';
     laserJobIsActive = isActive;
 
     // El estado del trabajo es por láser (host), pero el backend nunca
@@ -12234,6 +14159,10 @@ function renderLaserJob(job, jobHost) {
     if (state === 'error' && previousStateForHost && previousStateForHost !== 'error') {
         appAlert(job?.error || t('laserJobErrorGeneric'), t('laserJobErrorTitle'), 'danger');
         notifyUser(t('laserJobErrorTitle'), job?.error || t('laserJobErrorGeneric'), 'error');
+    }
+    if (state === 'incomplete' && previousStateForHost && previousStateForHost !== 'incomplete') {
+        appAlert(job?.error || t('laserJobUnknownGeneric'), t('laserJobUnknownTitle'), 'warning');
+        notifyUser(t('laserJobUnknownTitle'), job?.error || t('laserJobUnknownGeneric'), 'error');
     }
     if (state === 'completed' && previousStateForHost && previousStateForHost !== 'completed') {
         sendLaserBedMapSnapshotToHistory(host);
@@ -12380,8 +14309,28 @@ async function refreshLaserJob() {
 }
 
 let laserStatusPollInterval = null;
+let laserSelectorPollInterval = null;
+let laserSelectorRefreshing = false;
+
+// Vuelve a pedir el registro con su estado de conexión para que el selector
+// refleje caídas y regresos sin recargar. Sin solaparse si una vuelta tarda.
+async function refreshLaserSelectorPeriodic(alsoCnc) {
+    if (laserSelectorRefreshing) return;
+    laserSelectorRefreshing = true;
+    try {
+        const before = laserHostOptionsSignature();
+        await loadLaserHostSelector(true);
+        if (alsoCnc && laserHostOptionsSignature() !== before) renderCncHostOptions(document.getElementById('cnc-host-select')?.value || '');
+    } finally {
+        laserSelectorRefreshing = false;
+    }
+}
 
 function stopLaserPolling() {
+    if (laserSelectorPollInterval) {
+        clearInterval(laserSelectorPollInterval);
+        laserSelectorPollInterval = null;
+    }
     if (laserPollInterval) {
         clearInterval(laserPollInterval);
         laserPollInterval = null;
@@ -12403,6 +14352,7 @@ function startLaserPolling() {
     // consola, job) para que el trazo del corte en el grill se vea fluido
     // en vez de ir a saltos — antes todo compartía el mismo intervalo de 2.5s.
     laserStatusPollInterval = setInterval(refreshLaserStatus, 600);
+    laserSelectorPollInterval = setInterval(() => refreshLaserSelectorPeriodic(false), 10000);
     laserPollInterval = setInterval(() => {
         refreshLaserJob();
         refreshLaserConsole();
@@ -12415,10 +14365,16 @@ function renderLaserQueue(queue) {
     if (!container) return;
     if (!queue || !queue.length) {
         container.innerHTML = `<div class="empty-state-small">${t('laserQueueEmpty')}</div>`;
+        laserSelectedQueuePath = null;
+        syncLaserBedMapRender();
         return;
     }
+    // El archivo elegido sigue siendo el mismo entre refrescos; si ya no está
+    // en la cola, se toma el primero.
+    if (!queue.some(item => item.path === laserSelectedQueuePath)) laserSelectedQueuePath = queue[0].path;
+    syncLaserBedMapRender();
     container.innerHTML = queue.map(item => `
-        <div class="laser-queue-item" data-id="${item.id}" data-path="${escapeHtml(item.path)}">
+        <div class="laser-queue-item${item.path === laserSelectedQueuePath ? ' is-selected' : ''}" data-id="${item.id}" data-path="${escapeHtml(item.path)}">
             <div class="laser-queue-item-thumb" id="laser-queue-thumb-${item.id}"></div>
             <span class="laser-queue-item-name">${escapeHtml(item.filename)}</span>
             <div class="laser-queue-item-actions">
@@ -12440,6 +14396,12 @@ function renderLaserQueue(queue) {
             const fileUrl = `/uploads/gcode/${itemPath.split('/').map(encodeURIComponent).join('/')}`;
             loadRealGcodeThumbnail(thumbEl, itemPath, 'gcode', fileUrl);
         }
+        row.addEventListener('click', event => {
+            if (event.target.closest('button')) return;
+            laserSelectedQueuePath = itemPath;
+            container.querySelectorAll('.laser-queue-item').forEach(el => el.classList.toggle('is-selected', el === row));
+            syncLaserBedMapRender();
+        });
         row.querySelectorAll('button[data-action]').forEach(btn => {
             btn.addEventListener('click', async () => {
                 if (btn.dataset.action === 'play') {
@@ -12604,7 +14566,9 @@ function getSectionMachine(section) {
     migrateLegacySectionMachine(section);
     const devices = laserHostOptions.filter(device => laserDeviceInSection(device, section));
     const savedId = readLaserMachinePref(LASER_SECTION_MACHINE_KEYS[section].idKey);
-    return (savedId && devices.find(device => device.id === savedId)) || devices[0] || null;
+    return (savedId && devices.find(device => device.id === savedId))
+        || devices.find(device => device.online !== false)
+        || devices[0] || null;
 }
 
 // Host ACTUAL de la máquina seleccionada en la sección ('' si no hay). El
@@ -12666,6 +14630,13 @@ function applyLaserMachineKindUI(host) {
     }
 }
 
+// Nombre del desplegable de máquinas; `online === false` (probe HTTP del
+// registro) la marca como sin conexión en vez de ocultarla.
+function laserHostOptionLabel(device) {
+    const base = device.hostname ? `${device.hostname} (${device.host})` : device.host;
+    return device.online === false ? `${base} — ${t('bootOffline')}` : base;
+}
+
 function renderLaserHostOptions(activeHost) {
     const selectEl = document.getElementById('laser-host-select');
     if (!selectEl) return;
@@ -12674,7 +14645,7 @@ function renderLaserHostOptions(activeHost) {
         laserDevices = [{ host: activeHost, hostname: '' }, ...laserDevices];
     }
     selectEl.innerHTML = laserDevices.map(device => {
-        const label = device.hostname ? `${device.hostname} (${device.host})` : device.host;
+        const label = laserHostOptionLabel(device);
         const color = getDeviceKindColor(device.kind || 'laser');
         return `<option value="${escapeHtml(device.host)}" style="color:${color}">${escapeHtml(label)}</option>`;
     }).join('');
@@ -12797,14 +14768,61 @@ function renderLaserBedMap(host) {
     }
 
     if (emptyEl) emptyEl.hidden = true;
-    if (dotEl) dotEl.hidden = false;
+    // Sin punto ni rastro de lo grabado: el área muestra el render del archivo
+    // antes de enviarlo (ver showLaserBedMapRender); el avance va en la barra.
+    if (dotEl) dotEl.hidden = true;
     applyLaserMarkerToDot();
+    laserBedMapRenderedPath = null;
+    syncLaserBedMapRender();
     if (dimsEl) dimsEl.textContent = `${laserBedMapWorkArea.width} × ${laserBedMapWorkArea.height} mm`;
     mapEl.style.aspectRatio = `${laserBedMapWorkArea.width} / ${laserBedMapWorkArea.height}`;
     renderLaserBedMapAxisTicks();
 }
 
 let laserBedMapTracePoints = [];
+
+// Archivo de la cola cuyo render se ve en el área de trabajo (ruta relativa a
+// la biblioteca G-code). El PNG lo genera y cachea el servidor al importar el
+// archivo; aquí solo se coloca en mm usando los límites reales del trazo.
+let laserSelectedQueuePath = null;
+let laserBedMapRenderedPath = null;
+
+async function showLaserBedMapRender(path) {
+    const img = document.getElementById('laser-bed-map-render');
+    if (!img) return;
+    if (!path || !laserBedMapWorkArea) {
+        img.hidden = true;
+        img.removeAttribute('src');
+        laserBedMapRenderedPath = null;
+        return;
+    }
+    if (path === laserBedMapRenderedPath) return;
+    laserBedMapRenderedPath = path;
+    try {
+        const response = await fetch(`/api/gcode/render-meta?path=${encodeURIComponent(path)}`);
+        if (!response.ok) throw new Error('sin render');
+        const meta = await response.json();
+        // Si mientras llegaba la respuesta se eligió otro archivo, se descarta.
+        if (laserBedMapRenderedPath !== path || !meta.bounds || !laserBedMapWorkArea) {
+            if (laserBedMapRenderedPath === path) img.hidden = true;
+            return;
+        }
+        const area = laserBedMapWorkArea;
+        img.style.left = `${(meta.bounds.minX / area.width) * 100}%`;
+        img.style.bottom = `${(meta.bounds.minY / area.height) * 100}%`;
+        img.style.width = `${(meta.width_mm / area.width) * 100}%`;
+        img.style.height = `${(meta.height_mm / area.height) * 100}%`;
+        img.src = `/api/gcode/thumbnail?path=${encodeURIComponent(path)}`;
+        img.hidden = false;
+    } catch (error) {
+        img.hidden = true;
+        laserBedMapRenderedPath = null;
+    }
+}
+
+function syncLaserBedMapRender() {
+    showLaserBedMapRender(laserSelectedQueuePath);
+}
 
 function clearLaserBedMapTrace() {
     laserBedMapTracePoints = [];
@@ -12845,14 +14863,13 @@ async function sendLaserBedMapSnapshotToHistory(host) {
     }
 }
 
-function updateLaserBedMapPosition(x, y, tracing) {
+function updateLaserBedMapPosition(x, y) {
     const dotEl = document.getElementById('laser-bed-map-dot');
     if (!dotEl || !laserBedMapWorkArea || dotEl.hidden) return;
     const percentX = Math.min(100, Math.max(0, (x / laserBedMapWorkArea.width) * 100));
     const percentY = Math.min(100, Math.max(0, (y / laserBedMapWorkArea.height) * 100));
     dotEl.style.left = `${percentX}%`;
     dotEl.style.bottom = `${percentY}%`;
-    if (tracing) addLaserBedMapTracePoint(percentX, percentY);
 }
 
 // ── Mover el láser haciendo click sobre el mapa de cama ──
@@ -13386,8 +15403,15 @@ document.getElementById('laser-gamepad-reset-btn')?.addEventListener('click', as
     renderLaserGamepadMapList();
 });
 
-async function loadLaserHostSelector() {
+function laserHostOptionsSignature() {
+    return JSON.stringify(laserHostOptions.map(d => [d.host, d.id, d.hostname, d.kind, d.online]));
+}
+
+// `quiet`: refresco periódico; si nada cambió no se vuelve a pintar el
+// selector (evita parpadeos y remontar la cámara cada vuelta).
+async function loadLaserHostSelector(quiet = false) {
     try {
+        const signatureBefore = quiet ? laserHostOptionsSignature() : '';
         const registryResponse = await fetch('/api/laser/registry/status');
         const registryData = await registryResponse.json();
         const registryEntries = registryData.lasers || [];
@@ -13425,12 +15449,11 @@ async function loadLaserHostSelector() {
             }
         });
 
-        // El selector de conexión solo debe ofrecer placas realmente
-        // conectadas ahora mismo — "Todos los dispositivos" en Configuración
-        // ya cubre ver/quitar las que están sin conexión.
-        laserHostOptions = laserHostOptions.filter(device => device.online !== false);
-
-        renderLaserHostOptions(getSectionMachine('laser')?.host || '');
+        // Las máquinas sin conexión se quedan en el selector (marcadas) en
+        // vez de desaparecer: así se ve cuándo regresan sin recargar la página.
+        // Se respeta lo que el usuario tenga elegido ahora mismo en esta pestaña.
+        if (quiet && laserHostOptionsSignature() === signatureBefore) return;
+        renderLaserHostOptions(document.getElementById('laser-host-select')?.value || getSectionMachine('laser')?.host || '');
     } catch (error) {
         console.error(error);
     }
@@ -14244,25 +16267,40 @@ if (laserSdNewFolderBtn) {
 // (NOPAL->placa) hasta que termina. onUpdate(percent) en cada sondeo,
 // onDone(error) una sola vez al final (error=null si salió bien). ──
 function pollSdUploadProgress(uploadId, onUpdate, onDone) {
-    const interval = setInterval(async () => {
+    // Cadena de setTimeout en vez de setInterval: con setInterval, si el
+    // backend tardaba más de 400 ms en responder (la subida lo mantiene
+    // ocupado) se acumulaban sondeos en vuelo, todos veían "done" y cada uno
+    // llamaba a onDone -- decenas de avisos "Archivo subido", y los que
+    // llegaban después del /clear recibían 404 y mostraban el error.
+    let failures = 0;
+    const tick = async () => {
+        let progress;
         try {
             const response = await fetch(`/api/laser/sd/upload-progress/${encodeURIComponent(uploadId)}`);
             if (!response.ok) {
-                clearInterval(interval);
                 onDone(new Error(t('laserSdError')));
                 return;
             }
-            const progress = await response.json();
-            onUpdate(progress.total ? Math.round((progress.sent / progress.total) * 100) : 0);
-            if (progress.status === 'uploading') return;
-            clearInterval(interval);
-            fetch(`/api/laser/sd/upload-progress/${encodeURIComponent(uploadId)}/clear`, { method: 'POST' }).catch(() => {});
-            onDone(progress.status === 'done' ? null : new Error(progress.error || t('laserSdError')));
+            progress = await response.json();
+            failures = 0;
         } catch (error) {
-            clearInterval(interval);
-            onDone(error);
+            // Corte momentáneo de red: reintenta unas veces antes de rendirse.
+            if (++failures >= 5) {
+                onDone(error);
+                return;
+            }
+            setTimeout(tick, 1000);
+            return;
         }
-    }, 400);
+        onUpdate(progress.total ? Math.round((progress.sent / progress.total) * 100) : 0);
+        if (progress.status === 'uploading') {
+            setTimeout(tick, 400);
+            return;
+        }
+        fetch(`/api/laser/sd/upload-progress/${encodeURIComponent(uploadId)}/clear`, { method: 'POST' }).catch(() => {});
+        onDone(progress.status === 'done' ? null : new Error(progress.error || t('laserSdError')));
+    };
+    setTimeout(tick, 400);
 }
 
 // Resalta brevemente la fila recién subida en la lista (ver "la
@@ -14911,6 +16949,7 @@ document.querySelectorAll('#cnc-feed-mode-group .laser-step-btn').forEach(btn =>
 
 let cncStatusPollInterval = null;
 let cncSlowPollInterval = null;
+let cncSelectorPollInterval = null;
 let cncRapidPercent = 100;
 
 // Cada sección (Láser/CNC) recuerda su propia máquina en este navegador (ver
@@ -14929,7 +16968,7 @@ function renderCncHostOptions(activeHost) {
         || document.getElementById('cnc-host-select')?.value
         || cncDevices[0]?.host;
     selectEl.innerHTML = cncDevices.map(device => {
-        const label = device.hostname ? `${device.hostname} (${device.host})` : device.host;
+        const label = laserHostOptionLabel(device);
         return `<option value="${escapeHtml(device.host)}">${escapeHtml(label)}</option>`;
     }).join('');
     if (resolvedHost) selectEl.value = resolvedHost;
@@ -16006,6 +18045,7 @@ async function loadCncSection() {
     refreshCncSdSwitch(true);
     stopCncPolling();
     cncStatusPollInterval = setInterval(refreshCncStatus, 600);
+    cncSelectorPollInterval = setInterval(() => refreshLaserSelectorPeriodic(true), 10000);
     cncSlowPollInterval = setInterval(() => {
         refreshCncParserState();
         refreshCncJobFooter();
@@ -16016,6 +18056,7 @@ async function loadCncSection() {
 function stopCncPolling() {
     if (cncStatusPollInterval) { clearInterval(cncStatusPollInterval); cncStatusPollInterval = null; }
     if (cncSlowPollInterval) { clearInterval(cncSlowPollInterval); cncSlowPollInterval = null; }
+    if (cncSelectorPollInterval) { clearInterval(cncSelectorPollInterval); cncSelectorPollInterval = null; }
 }
 
 const cncHostSelect = document.getElementById('cnc-host-select');
@@ -17605,13 +19646,49 @@ if (laserUnlockBtn) {
 let laserFireActive = false;
 let laserFireLastOffAt = 0;
 
-async function laserFireOff() {
-    const label = document.getElementById('laser-fire-label');
-    await sendLaserRawCommand('M5');
+// "Encender láser" es un disparo de prueba: en el modo láser de GRBL ($32=1) un
+// M3 suelto no emite, así que el servidor manda un G1 diminuto y lento (ver
+// fire_test en laser_service.py). Dura unos segundos por sí solo; apagar a
+// mano lo corta antes.
+let laserFireTimer = null;
+
+function laserFireMarkOff() {
+    clearTimeout(laserFireTimer);
+    laserFireTimer = null;
     laserFireActive = false;
-    laserFireLastOffAt = Date.now();
     document.getElementById('laser-fire-btn')?.classList.remove('active');
+    const label = document.getElementById('laser-fire-label');
     if (label) label.textContent = t('laserFireOn');
+}
+
+async function laserFirePost(url, fields) {
+    const host = getActiveSectionLaserHost();
+    if (!host) {
+        appAlert(t('laserNoMachineSelected'), '', 'warning');
+        return null;
+    }
+    try {
+        const formData = new FormData();
+        formData.append('host', host);
+        Object.entries(fields || {}).forEach(([key, value]) => formData.append(key, String(value)));
+        const response = await fetch(url, { method: 'POST', body: formData });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            appAlert(data.detail || 'No se pudo completar la acción del láser', '', 'warning');
+            return null;
+        }
+        return data;
+    } catch (error) {
+        console.error(error);
+        return null;
+    }
+}
+
+async function laserFireOff() {
+    // Se marca apagado aunque la respuesta falle: el estado real lo manda el láser.
+    const result = await laserFirePost('/api/laser/fire/stop');
+    laserFireLastOffAt = Date.now();
+    if (result) laserFireMarkOff();
 }
 
 async function laserFireOn() {
@@ -17619,11 +19696,15 @@ async function laserFireOn() {
     const label = document.getElementById('laser-fire-label');
     const powerInput = document.getElementById('laser-fire-power-input');
     const powerPercent = Math.max(0, Math.min(100, parseInt(powerInput?.value, 10) || 0));
-    const powerS = Math.round((powerPercent / 100) * LASER_POWER_S_MAX);
-    await sendLaserRawCommand(`M3 S${powerS}`);
+    const powerS = Math.max(1, Math.round((powerPercent / 100) * LASER_POWER_S_MAX));
+    const result = await laserFirePost('/api/laser/fire', { power_s: powerS });
+    if (!result) return;   // no se pinta "encendido" si la placa no lo aceptó
     laserFireActive = true;
     document.getElementById('laser-fire-btn')?.classList.add('active');
     if (label) label.textContent = t('laserFireOff');
+    // El disparo termina solo cuando acaba su movimiento; el botón lo refleja.
+    clearTimeout(laserFireTimer);
+    if (result.duration_s > 0) laserFireTimer = setTimeout(laserFireMarkOff, result.duration_s * 1000);
 }
 
 function toggleLaserFire() {
@@ -18110,7 +20191,7 @@ document.getElementById('marlin-printers-add-btn')?.addEventListener('click', ()
     switchSection('settings');
     showToast(t('marlinPrinterAddGoSettingsHint'));
     setTimeout(() => {
-        document.getElementById('usb-ports-list')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        revealInSettings('usb-ports-list');
     }, 200);
 });
 
@@ -18298,7 +20379,7 @@ document.getElementById('elegoo-printers-add-btn')?.addEventListener('click', ()
     switchSection('settings');
     showToast(t('elegooPrinterAddGoSettingsHint'));
     setTimeout(() => {
-        document.getElementById('elegoo-discover-list')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        revealInSettings('elegoo-discover-list');
     }, 200);
 });
 
@@ -18645,7 +20726,7 @@ document.getElementById('flashforge-printers-add-btn')?.addEventListener('click'
     switchSection('settings');
     showToast(t('flashforgePrinterAddGoSettingsHint'));
     setTimeout(() => {
-        document.getElementById('flashforge-discover-list')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        revealInSettings('flashforge-discover-list');
     }, 200);
 });
 
@@ -19003,7 +21084,7 @@ document.getElementById('bambu-printers-add-btn')?.addEventListener('click', () 
     switchSection('settings');
     showToast(t('bambuPrinterAddGoSettingsHint'));
     setTimeout(() => {
-        document.getElementById('bambu-discover-list')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        revealInSettings('bambu-discover-list');
     }, 200);
 });
 
@@ -19353,25 +21434,7 @@ async function openMarlinPrinterModal(device) {
 
     const consoleContainer = document.getElementById('marlin-printer-modal-console');
     if (consoleContainer) {
-        consoleContainer.innerHTML = `
-            <div class="temp-card">
-                <div class="temp-card-header">
-                    <div class="temp-card-header-left" role="heading" aria-level="3">
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="3"/><line x1="6" y1="16" x2="6" y2="16.01"/></svg>
-                        <span>${t('console')}</span>
-                    </div>
-                </div>
-                <div class="temp-card-body">
-                    <div class="console-log" id="marlin-printer-console-log"></div>
-                    <form class="console-input-row" id="marlin-printer-console-form">
-                        <input type="text" id="marlin-printer-console-input" autocomplete="off" placeholder="${escapeHtml(t('consoleInputPlaceholder'))}">
-                        <button type="submit" class="btn-icon-dark" title="${escapeHtml(t('consoleInputPlaceholder'))}">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-                        </button>
-                    </form>
-                </div>
-            </div>
-        `;
+        consoleContainer.innerHTML = marlinModalConsoleHtml();
         wireMarlinConsoleForm(device);
     }
 
@@ -19644,26 +21707,72 @@ async function applyMarlinTempTarget(device, heater, container) {
     }
 }
 
+// Consola del modal de Marlin: misma apariencia y funciones que la sección
+// Consolas (comandos marcados, colores por tipo, historial, copiar, guardar,
+// cargar archivo), con su propio estado porque aquí hay una sola máquina.
+const marlinModalConsole = { history: [], histIdx: -1, draft: '', clearedAt: 0, autoscroll: true, lastSignature: '', lastText: '' };
+
+function marlinModalConsoleHtml() {
+    const admin = cxIsAdmin();
+    const icon = path => `<svg class="cx-ico" viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+    const dis = admin ? '' : ' disabled';
+    return `
+        <div class="temp-card cx-modal-console cx-mode-printer">
+            <div class="temp-card-header">
+                <div class="temp-card-header-left" role="heading" aria-level="3">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="3"/><line x1="6" y1="16" x2="6" y2="16.01"/></svg>
+                    <span>${escapeHtml(t('console'))}</span>
+                </div>
+            </div>
+            <div class="temp-card-body">
+                <div class="console-log cx-log" id="marlin-printer-console-log" role="log" aria-live="off" tabindex="0"></div>
+                <form class="cx-input-row" id="marlin-printer-console-form" autocomplete="off">
+                    <input type="text" id="marlin-printer-console-input" class="cx-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${escapeHtml(t('cxInputPlaceholder'))}" aria-label="${escapeHtml(t('cxInputPlaceholder'))}"${dis}>
+                    <button type="submit" class="cx-icon-btn cx-send-btn" aria-label="${escapeHtml(t('cxSend'))}"${dis}>${icon('<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/>')}</button>
+                </form>
+                <p class="cx-admin-note" data-i18n="cxAdminOnly"${admin ? ' hidden' : ''}>${escapeHtml(t('cxAdminOnly'))}</p>
+                <div class="cx-bottombar">
+                    <button type="button" class="cx-text-btn" data-mc="clear">${icon('<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>')}<span>${escapeHtml(t('cxClearLog'))}</span></button>
+                    <button type="button" class="cx-text-btn" data-mc="copy">${icon('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/>')}<span>${escapeHtml(t('cxCopyLog'))}</span></button>
+                    <button type="button" class="cx-text-btn" data-mc="save">${icon('<path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M4 20h16"/>')}<span>${escapeHtml(t('cxSaveLog'))}</span></button>
+                    <button type="button" class="cx-text-btn" data-mc="load"${dis}>${icon('<path d="M12 16V4"/><path d="M7 8l5-5 5 5"/><path d="M4 20h16"/>')}<span>${escapeHtml(t('cxLoadFile'))}</span></button>
+                    <button type="button" class="cx-text-btn" data-mc="macros">${icon(CX_ICONS.bolt)}<span>${escapeHtml(t('cxOpenMacros'))}</span></button>
+                    <input type="file" id="marlin-console-file" accept=".gcode,.gco,.txt,.nc" hidden>
+                    <button type="button" class="cx-switch" data-mc="autoscroll" role="switch" aria-checked="${marlinModalConsole.autoscroll}">
+                        <span class="cx-switch-track" aria-hidden="true"><span class="cx-switch-thumb"></span></span>
+                        <span>${escapeHtml(t('cxAutoscroll'))}</span>
+                    </button>
+                </div>
+            </div>
+        </div>`;
+}
+
 function renderMarlinConsoleLog(messages) {
     const logEl = document.getElementById('marlin-printer-console-log');
     if (!logEl) return;
-    if (!messages || !messages.length) {
-        logEl.innerHTML = '';
+    const state = marlinModalConsole;
+    const visible = (messages || []).filter(msg => !state.clearedAt || (msg.time || 0) > state.clearedAt);
+    const signature = JSON.stringify(visible);
+    if (signature === state.lastSignature) return;
+    state.lastSignature = signature;
+    state.lastText = visible.map(msg => `${cxClock(msg.time)} ${msg.message || ''}`.trim()).join('\n');
+    if (!visible.length) {
+        logEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('cxLogEmpty'))}</div>`;
         return;
     }
-    const wasAtBottom = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-    logEl.innerHTML = messages.map(msg => {
-        const time = msg.time ? new Date(msg.time * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
-        return `<div class="console-line"><span class="console-line-time">${time}</span><span class="console-line-message">${escapeHtml(msg.message || '')}</span></div>`;
+    const previousTop = logEl.scrollTop;
+    logEl.innerHTML = visible.map(msg => {
+        const kind = cxClassifyLine(msg);
+        return `<div class="console-line cx-line cx-line-${kind}"><time class="cx-line-time">${cxClock(msg.time)}</time><span class="cx-line-message">${escapeHtml(msg.message || '')}</span></div>`;
     }).join('');
-    if (wasAtBottom) logEl.scrollTop = logEl.scrollHeight;
+    logEl.scrollTop = state.autoscroll ? logEl.scrollHeight : previousTop;
 }
 
 async function refreshMarlinConsole() {
     const device = marlinModalDevice;
     if (!device) return;
     try {
-        const response = await fetch(`/api/marlin-printers/console?device=${encodeURIComponent(device)}&count=150`);
+        const response = await fetch(`/api/console/messages?device=${encodeURIComponent(device)}&count=150`);
         const data = await response.json();
         renderMarlinConsoleLog(data.messages || []);
     } catch (error) {
@@ -19671,24 +21780,126 @@ async function refreshMarlinConsole() {
     }
 }
 
+async function marlinConsoleLoadHistory(device) {
+    try {
+        const data = await cxRequest(`/api/console/history?device=${encodeURIComponent(device)}&limit=50`);
+        marlinModalConsole.history = Array.isArray(data.history) ? data.history : [];
+    } catch (error) {
+        marlinModalConsole.history = [];
+    }
+    marlinModalConsole.histIdx = -1;
+}
+
 function wireMarlinConsoleForm(device) {
     const form = document.getElementById('marlin-printer-console-form');
     if (!form) return;
+    const state = marlinModalConsole;
+    Object.assign(state, { history: [], histIdx: -1, draft: '', clearedAt: 0, lastSignature: '', lastText: '' });
+    const input = document.getElementById('marlin-printer-console-input');
+    marlinConsoleLoadHistory(device);
+
     form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const input = document.getElementById('marlin-printer-console-input');
+        if (!cxIsAdmin()) return;
         const command = input?.value.trim();
         if (!command) return;
         input.value = '';
+        state.histIdx = -1;
+        state.draft = '';
         try {
             const formData = new FormData();
             formData.append('device', device);
             formData.append('command', command);
-            await fetch('/api/marlin-printers/console', { method: 'POST', body: formData });
+            await cxRequest('/api/console/command', { method: 'POST', body: formData }, t('cxCommandFailed'));
+            marlinConsoleLoadHistory(device);
         } catch (error) {
-            console.error(error);
+            showToast(error.message || t('cxCommandFailed'), 'error');
+            if (input && !input.value) input.value = command;
         }
         [150, 400, 900, 1800].forEach(delay => setTimeout(refreshMarlinConsole, delay));
+    });
+
+    // Historial con ↑/↓, igual que en Consolas.
+    input?.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+        if (!state.history.length) return;
+        event.preventDefault();
+        if (event.key === 'ArrowUp') {
+            if (state.histIdx === -1) state.draft = input.value;
+            if (state.histIdx < state.history.length - 1) state.histIdx += 1;
+            input.value = state.history[state.histIdx];
+        } else {
+            if (state.histIdx === -1) return;
+            state.histIdx -= 1;
+            input.value = state.histIdx === -1 ? state.draft : state.history[state.histIdx];
+        }
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+    });
+
+    const fileInput = document.getElementById('marlin-console-file');
+    fileInput?.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        fileInput.value = '';
+        if (!file) return;
+        const formData = new FormData();
+        formData.append('device', device);
+        formData.append('file', file);
+        try {
+            const data = await cxRequest('/api/console/run-file', { method: 'POST', body: formData }, t('cxFileFailed'));
+            showToast(cxFormat(t('cxFileSent'), { sent: data.sent ?? 0, skipped: data.skipped ?? 0 }));
+            refreshMarlinConsole();
+        } catch (error) {
+            appAlert(error.message || t('cxFileFailed'), '', 'danger');
+        }
+    });
+
+    document.querySelectorAll('#marlin-printer-modal-console [data-mc]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const action = btn.dataset.mc;
+            if (action === 'clear') {
+                state.clearedAt = Date.now() / 1000;
+                state.lastSignature = '';
+                state.lastText = '';
+                const logEl = document.getElementById('marlin-printer-console-log');
+                if (logEl) logEl.innerHTML = `<div class="empty-state-small">${escapeHtml(t('cxLogEmpty'))}</div>`;
+            } else if (action === 'copy') {
+                try {
+                    await navigator.clipboard.writeText(state.lastText);
+                    showToast(t('cxCopied'));
+                } catch (error) {
+                    showToast(t('cxCopyFailed'), 'error');
+                }
+            } else if (action === 'save') {
+                try {
+                    const response = await fetch(`/api/console/log/export?device=${encodeURIComponent(device)}&count=500`);
+                    if (!response.ok) throw new Error(t('cxSaveFailed'));
+                    const blob = await response.blob();
+                    const disposition = response.headers.get('Content-Disposition') || '';
+                    const match = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition);
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = match ? decodeURIComponent(match[1]) : 'consola-marlin.log';
+                    document.body.appendChild(link);
+                    link.click();
+                    link.remove();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                } catch (error) {
+                    showToast(error.message || t('cxSaveFailed'), 'error');
+                }
+            } else if (action === 'load') {
+                fileInput?.click();
+            } else if (action === 'autoscroll') {
+                state.autoscroll = !state.autoscroll;
+                btn.setAttribute('aria-checked', String(state.autoscroll));
+            } else if (action === 'macros') {
+                // Las macros y plantillas viven en Consolas: se abre con esta máquina elegida.
+                closeMarlinPrinterModal();
+                consoleSelectedPort = `m:${device}`;
+                switchSection('console');
+            }
+        });
     });
 }
 
@@ -20366,6 +22577,7 @@ function loadPluginAsset(plugin) {
 }
 
 async function loadInstalledPluginModules(catalog = null) {
+    let failedPlugins = 0;
     try {
         let list = catalog;
         if (!Array.isArray(list)) {
@@ -20373,9 +22585,13 @@ async function loadInstalledPluginModules(catalog = null) {
             if (!response.ok) return;
             list = (await response.json()).plugins || [];
         }
-        await Promise.all(list.filter(plugin => plugin.installed && plugin.enabled && plugin.frontend).map(loadPluginAsset));
+        const settled = await Promise.allSettled(list.filter(plugin => plugin.installed && plugin.enabled && plugin.frontend).map(loadPluginAsset));
+        failedPlugins = settled.filter(item => item.status === 'rejected').length;
     } catch (error) {
         console.error('Error al cargar plugins:', error);
+    } finally {
+        // La pantalla de carga espera esto para dar los plugins por cargados.
+        window.dispatchEvent(new CustomEvent('nopal:plugins-ready', { detail: { failed: failedPlugins } }));
     }
 }
 
@@ -20397,7 +22613,8 @@ function pluginIconSvg(icon, size = 24) {
         cpu: '<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
         camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
         banknote: '<rect width="20" height="12" x="2" y="6" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01M18 12h.01"/>',
-        spool: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>'
+        spool: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>',
+        mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>'
     };
     return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${paths[icon] || paths.shapes}</svg>`;
 }
@@ -20863,7 +23080,7 @@ if (sidebarHelpBtn) {
 let currentModelsPath = '';
 let currentModelsData = { folders: [], files: [] };
 let modelsSearchQuery = '';
-let modelsSortMode = localStorage.getItem('nopalModelsSort') || 'name-asc';
+let modelsSortMode = localStorage.getItem('nopalModelsSort') || 'date-desc';
 let modelsFilterMode = 'all';
 let modelsTagFilter = '';
 let modelsViewMode = localStorage.getItem('nopalModelsView') || 'list';
@@ -21195,10 +23412,12 @@ function renderModelsFullPage(filterQuery = modelsSearchQuery) {
     const rows = pageFiles.map(model => {
         const extension = String(model.extension || '').replace('.', '').toUpperCase() || '—';
         const checked = getBulkSelection('model').has(model.id) ? 'checked' : '';
-        return `<tr class="${model.id === selectedModelId ? 'selected' : ''}" data-model-id="${escapeHtml(model.id)}"><td class="select-col"><input type="checkbox" class="row-select-checkbox" data-model-id="${escapeHtml(model.id)}" ${checked}></td><td class="model-name"><span class="model-format-icon">${escapeHtml(extension)}</span><strong>${escapeHtml(model.name)}</strong>${getFavoriteModelIds().has(model.id) ? '<span class="gcode-file-favorite">★</span>' : ''}</td><td>${isGcodeFile(model) ? 'G-code' : t('model3D')}</td><td><span class="tag-pill">${escapeHtml(extension)}</span></td><td>${formatSize(model.size)}</td><td>${formatDate(model.modified)}</td><td>${escapeHtml(model.dimensions || '—')}</td><td><span class="gcode-status-ok" title="${t('libraryAvailable')}">✓</span></td><td><button type="button" class="gcode-row-menu" data-model-row-menu title="${t('libraryActions')}">•••</button></td></tr>`;
+        return `<tr class="${model.id === selectedModelId ? 'selected' : ''}" data-model-id="${escapeHtml(model.id)}"><td class="select-col"><input type="checkbox" class="row-select-checkbox" data-model-id="${escapeHtml(model.id)}" ${checked}></td><td class="model-name"><span class="model-thumb" data-thumb-for="${escapeHtml(model.id)}" aria-hidden="true"><span class="model-origins" data-origins-for="${escapeHtml(model.id)}"></span></span><span class="model-format-icon">${escapeHtml(extension)}</span><strong>${escapeHtml(model.name)}</strong><span class="model-origins model-origins-inline" data-origins-for="${escapeHtml(model.id)}"></span>${getFavoriteModelIds().has(model.id) ? '<span class="gcode-file-favorite">★</span>' : ''}</td><td>${isGcodeFile(model) ? 'G-code' : t('model3D')}</td><td><span class="tag-pill">${escapeHtml(extension)}</span></td><td>${formatSize(model.size)}</td><td>${formatDate(model.modified)}</td><td>${escapeHtml(model.dimensions || '—')}</td><td><span class="gcode-status-ok" title="${t('libraryAvailable')}">✓</span></td><td><button type="button" class="gcode-row-menu" data-model-row-menu title="${t('libraryActions')}">•••</button></td></tr>`;
     }).join('');
     container.innerHTML = `<table class="models-table"><thead><tr><th class="select-col"><input type="checkbox" class="select-all-checkbox" id="models-select-all"></th><th>${t('columnName')}</th><th>${t('columnType')}</th><th>${t('libraryFormat')}</th><th>${t('columnSize')}</th><th>${t('previewMetaModified')}</th><th>${t('columnDimensions')}</th><th>${t('libraryStatus')}</th><th aria-label="${t('libraryActions')}">•••</th></tr></thead><tbody>${rows}</tbody></table>`;
     wireBulkSelection('model', container, pageFiles);
+    loadModelCardThumbs(container, pageFiles);
+    applyModelOrigins(container, pageFiles);
     container.querySelectorAll('tbody tr[data-model-id]').forEach(row => {
         row.addEventListener('click', event => { if (event.target.closest('.row-select-checkbox')) return; const model = currentModelsData.files.find(item => item.id === row.dataset.modelId); if (model) selectPreviewModel(model); });
         row.querySelector('[data-model-row-menu]')?.addEventListener('click', event => { event.stopPropagation(); const model = currentModelsData.files.find(item => item.id === row.dataset.modelId); if (model) selectPreviewModel(model); });
@@ -21309,6 +23528,7 @@ const settingsShowOfflineMachines = document.getElementById('settings-show-offli
 const settingsSoundAlerts = document.getElementById('settings-sound-alerts');
 const settingsLaserHomeConfirm = document.getElementById('settings-laser-home-confirm');
 const settingsOnboardingHints = document.getElementById('settings-onboarding-hints');
+const settingsBootScreen = document.getElementById('settings-boot-screen');
 const settingsSaveBtn = document.getElementById('settings-save-btn');
 
 function createOptionSwitch(containerId, onSelect) {
@@ -21929,6 +24149,7 @@ function loadSettingsPanel() {
     if (settingsSoundAlerts) settingsSoundAlerts.checked = isSoundAlertsEnabled();
     if (settingsLaserHomeConfirm) settingsLaserHomeConfirm.checked = isLaserHomeConfirmEnabled();
     if (settingsOnboardingHints) settingsOnboardingHints.checked = isOnboardingHintsEnabled();
+    if (settingsBootScreen) settingsBootScreen.checked = window.NopalBoot ? window.NopalBoot.enabled() : true;
     settingsUiScaleSwitch.setValue(savedUiScale);
     settingsCncModeSwitch.setValue(localStorage.getItem('cncDashboardMode') || 'simple');
 
@@ -21968,6 +24189,7 @@ async function loadAboutInfo() {
 
         if (diag) {
             versionEl.textContent = diag.app_version || '—';
+            updateSettingsServerCard(diag);
             // "unavailable" en vez de "—": NOPAL puede correr sin .git (un
             // .zip descargado), y ese caso se distingue de "no se pudo leer
             // por ahora" en vez de verse igual.
@@ -22270,6 +24492,9 @@ function saveSettings() {
     if (settingsOnboardingHints) {
         localStorage.setItem('onboardingHintsEnabled', settingsOnboardingHints.checked ? 'true' : 'false');
     }
+    if (settingsBootScreen) {
+        localStorage.setItem('nopalBootScreen', settingsBootScreen.checked ? 'on' : 'off');
+    }
     const uiScaleValue = settingsUiScaleSwitch.getValue();
     if (uiScaleValue) {
         localStorage.setItem('uiScale', uiScaleValue);
@@ -22325,6 +24550,9 @@ if (settingsLaserHomeConfirm) {
 }
 if (settingsOnboardingHints) {
     settingsOnboardingHints.addEventListener('change', saveSettings);
+}
+if (settingsBootScreen) {
+    settingsBootScreen.addEventListener('change', saveSettings);
 }
 if (settingsSaveBtn) {
     settingsSaveBtn.addEventListener('click', saveSettings);
@@ -22388,10 +24616,44 @@ const THEME_WALLPAPER_CONFIG = {
     ai: { storageKey: AI_WALLPAPER_KEY, cssVar: '--ai-wallpaper', options: AI_WALLPAPER_OPTIONS },
 };
 
+// Carrusel: con él encendido, el fondo sale de la hora del reloj (no de un
+// contador en memoria), así sigue su curso al recargar y coincide entre
+// pestañas. Rota SOLO entre las miniaturas marcadas con la paloma (de
+// cualquier fila: un fondo de Desert puede rotar en Red). Sin marcar nada
+// aún, arranca con las tres del tema activo.
+const WALLPAPER_CAROUSEL_KEY = 'nopalWallpaperCarousel';
+const WALLPAPER_CAROUSEL_MINUTES = [1, 5, 15, 30, 60];
+
+function getWallpaperCarousel() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(WALLPAPER_CAROUSEL_KEY) || 'null');
+        const minutes = WALLPAPER_CAROUSEL_MINUTES.includes(saved?.minutes) ? saved.minutes : 15;
+        const included = Array.isArray(saved?.included) ? saved.included.filter(u => typeof u === 'string') : null;
+        return { enabled: !!saved?.enabled, minutes, included };
+    } catch (_) {
+        return { enabled: false, minutes: 15, included: null };
+    }
+}
+
+function saveWallpaperCarousel(state) {
+    try {
+        localStorage.setItem(WALLPAPER_CAROUSEL_KEY, JSON.stringify(state));
+    } catch (_) { /* sin almacenamiento: vale esta sesión */ }
+}
+
+function wallpaperCarouselPool(theme, carousel) {
+    const config = THEME_WALLPAPER_CONFIG[theme];
+    if (!config) return [];
+    return carousel.included && carousel.included.length ? carousel.included : config.options;
+}
+
 function getThemeWallpaperUrl(theme) {
     const config = THEME_WALLPAPER_CONFIG[theme];
     if (!config) return null;
-    return localStorage.getItem(config.storageKey) || config.options[0];
+    const carousel = getWallpaperCarousel();
+    if (!carousel.enabled) return localStorage.getItem(config.storageKey) || config.options[0];
+    const pool = wallpaperCarouselPool(theme, carousel);
+    return pool[Math.floor(Date.now() / (carousel.minutes * 60000)) % pool.length];
 }
 
 function applyThemeWallpaper(theme) {
@@ -22413,9 +24675,16 @@ function applyThemeWallpaper(theme) {
 function refreshWallpaperThumbActiveStates() {
     const activeTheme = settingsTheme?.value || localStorage.getItem('theme') || 'dark';
     const activeUrl = getThemeWallpaperUrl(activeTheme);
+    const carousel = getWallpaperCarousel();
+    const pool = carousel.enabled ? wallpaperCarouselPool(activeTheme, carousel) : [];
+    document.body.classList.toggle('wallpaper-carousel-on', carousel.enabled && THEME_WALLPAPER_CONFIG[activeTheme] !== undefined);
     document.querySelectorAll('.theme-option-wallpaper-thumb').forEach(btn => {
         const src = btn.querySelector('img')?.getAttribute('src');
-        btn.classList.toggle('active', Boolean(activeUrl) && src === activeUrl);
+        // Con el carrusel encendido, la paloma marca lo que rota y el anillo
+        // "activo" se apaga (el fondo cambia solo).
+        btn.classList.toggle('is-included', carousel.enabled && pool.includes(src));
+        btn.classList.toggle('active', !carousel.enabled && Boolean(activeUrl) && src === activeUrl);
+        btn.setAttribute('aria-pressed', carousel.enabled ? String(pool.includes(src)) : String(src === activeUrl));
     });
 }
 
@@ -22432,6 +24701,77 @@ function applyAllThemeWallpapers() {
     Object.keys(THEME_WALLPAPER_CONFIG).forEach(applyThemeWallpaper);
     refreshWallpaperThumbActiveStates();
 }
+
+// Revisa cada 20 s si ya toca el siguiente fondo; precarga la imagen antes de
+// cambiarla para que no parpadee. Con el carrusel apagado no hace nada.
+let wallpaperCarouselShown = null;
+function tickWallpaperCarousel() {
+    const carousel = getWallpaperCarousel();
+    if (!carousel.enabled) { wallpaperCarouselShown = null; return; }
+    const activeTheme = settingsTheme?.value || localStorage.getItem('theme') || 'dark';
+    const url = getThemeWallpaperUrl(activeTheme);
+    if (!url || url === wallpaperCarouselShown) return;
+    const image = new Image();
+    image.onload = image.onerror = () => {
+        wallpaperCarouselShown = url;
+        applyAllThemeWallpapers();
+    };
+    image.src = url;
+}
+setInterval(tickWallpaperCarousel, 20000);
+
+function toggleWallpaperInCarousel(url, carousel) {
+    const activeTheme = settingsTheme?.value || localStorage.getItem('theme') || 'dark';
+    const pool = [...wallpaperCarouselPool(activeTheme, carousel)];
+    const at = pool.indexOf(url);
+    if (at >= 0) {
+        // Siempre debe quedar al menos un fondo en la rotación.
+        if (pool.length === 1) { showToast(t('wallpaperCarouselMinOne'), 'warning'); return; }
+        pool.splice(at, 1);
+    } else {
+        pool.push(url);
+    }
+    saveWallpaperCarousel({ enabled: true, minutes: carousel.minutes, included: pool });
+    wallpaperCarouselShown = null;
+    applyAllThemeWallpapers();
+}
+
+(function initWallpaperCarouselControls() {
+    const toggle = document.getElementById('wallpaper-carousel-enabled');
+    const group = document.getElementById('wallpaper-carousel-interval');
+    if (!toggle || !group) return;
+    const pills = [...group.querySelectorAll('.wallpaper-pill')];
+    const state = getWallpaperCarousel();
+    let minutes = state.minutes;
+    toggle.checked = state.enabled;
+    // Píldoras: la marcada es el intervalo; sin el carrusel encendido quedan apagadas.
+    const syncPills = () => {
+        pills.forEach(pill => {
+            const on = Number(pill.dataset.minutes) === minutes;
+            pill.classList.toggle('active', on);
+            pill.setAttribute('aria-checked', String(on));
+            pill.disabled = !toggle.checked;
+        });
+        group.classList.toggle('is-disabled', !toggle.checked);
+    };
+    const save = () => {
+        const current = getWallpaperCarousel();
+        const activeTheme = settingsTheme?.value || localStorage.getItem('theme') || 'dark';
+        // Al encender por primera vez, la rotación arranca con las del tema activo.
+        const included = current.included || (THEME_WALLPAPER_CONFIG[activeTheme] ? [...THEME_WALLPAPER_CONFIG[activeTheme].options] : null);
+        saveWallpaperCarousel({ enabled: toggle.checked, minutes, included });
+        syncPills();
+        wallpaperCarouselShown = null;
+        applyAllThemeWallpapers();
+    };
+    toggle.addEventListener('change', save);
+    pills.forEach(pill => pill.addEventListener('click', () => {
+        minutes = Number(pill.dataset.minutes);
+        save();
+    }));
+    syncPills();
+    refreshWallpaperThumbActiveStates();
+})();
 
 const nopalThemeSelectBtn = document.getElementById('nopal-theme-select-btn');
 if (nopalThemeSelectBtn) {
@@ -22477,7 +24817,10 @@ document.querySelectorAll('.theme-option-wallpaper-thumb').forEach(btn => {
     btn.addEventListener('click', event => {
         event.stopPropagation();
         const url = btn.querySelector('img')?.getAttribute('src');
-        if (url) setActiveThemeWallpaper(url);
+        if (!url) return;
+        const carousel = getWallpaperCarousel();
+        if (carousel.enabled) { toggleWallpaperInCarousel(url, carousel); return; }
+        setActiveThemeWallpaper(url);
     });
     // Miniatura sin archivo subido todavía -- se reemplaza por un
     // placeholder en vez de dejar el ícono de imagen rota del navegador.
@@ -22872,7 +25215,8 @@ loadAccessoryArduinoDiscoverList();
 loadDashboardMatrixPreview();
 refreshDeviceNavVisibility();
 refreshFlashforgeNavVisibility();
-maybeStartTour('dashboard');
+// El recorrido espera a que se cierre la pantalla de carga para no arrancar debajo de ella.
+(window.NopalBoot ? window.NopalBoot.ready : Promise.resolve()).then(() => maybeStartTour('dashboard'));
 
 // loadPrinters ya queda programado por setupPrinterRefresh(), que además
 // respeta la preferencia del usuario. No crear un segundo intervalo aquí.
@@ -22928,24 +25272,57 @@ function renderUsersList(users) {
         return;
     }
 
-    container.innerHTML = users.map(user => `
-        <div class="usb-port-item" data-id="${escapeHtml(user.id)}">
-            <div class="usb-port-item-info">
-                <strong>${escapeHtml(user.username)}</strong>
-                <span>${user.created_at ? new Date(user.created_at * 1000).toLocaleDateString() : ''}</span>
-            </div>
-            <select class="user-item-role-select" data-id="${escapeHtml(user.id)}">
+    const myId = currentAuthUser && currentAuthUser.user_id;
+    container.innerHTML = users.map(user => {
+        const isSelf = !!myId && user.id === myId;
+        const roleLabel = user.role === 'admin' ? t('usersRoleAdmin') : t('usersRoleOperator');
+        const roleControl = isSelf
+            ? `<span class="user-item-role-fixed" title="${escapeHtml(t('usersSelfRoleLocked'))}">${escapeHtml(roleLabel)}</span>`
+            : `<select class="user-item-role-select" data-id="${escapeHtml(user.id)}">
                 <option value="operador"${user.role === 'operador' ? ' selected' : ''}>${escapeHtml(t('usersRoleOperator'))}</option>
                 <option value="admin"${user.role === 'admin' ? ' selected' : ''}>${escapeHtml(t('usersRoleAdmin'))}</option>
-            </select>
-            <button type="button" class="theme-option-icon-btn user-reset-password-btn" data-id="${escapeHtml(user.id)}" title="${escapeHtml(t('usersResetPassword'))}">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-            </button>
+            </select>`;
+        const removeBtn = isSelf ? '' : `
             <button type="button" class="theme-option-icon-btn theme-option-icon-btn-danger user-remove-btn" data-id="${escapeHtml(user.id)}" title="${escapeHtml(t('usersRemove'))}">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>`;
+        return `
+        <div class="usb-port-item" data-id="${escapeHtml(user.id)}">
+            <div class="usb-port-item-info">
+                <strong>${escapeHtml(user.username)}${isSelf ? ` <small>(${escapeHtml(t('usersYou'))})</small>` : ''}</strong>
+                <span>${user.created_at ? new Date(user.created_at * 1000).toLocaleDateString() : ''}</span>
+            </div>
+            ${roleControl}
+            <button type="button" class="theme-option-icon-btn user-rename-btn" data-id="${escapeHtml(user.id)}" data-name="${escapeHtml(user.username)}" title="${escapeHtml(t('usersRename'))}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
             </button>
-        </div>
-    `).join('');
+            <button type="button" class="theme-option-icon-btn user-reset-password-btn" data-id="${escapeHtml(user.id)}" title="${escapeHtml(t('usersResetPassword'))}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </button>${removeBtn}
+        </div>`;
+    }).join('');
+
+    container.querySelectorAll('.user-rename-btn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            const newName = prompt(t('usersRenamePrompt'), btn.dataset.name || '');
+            if (newName === null || !newName.trim() || newName.trim() === btn.dataset.name) return;
+            try {
+                const formData = new FormData();
+                formData.append('user_id', btn.dataset.id);
+                formData.append('username', newName.trim());
+                const response = await fetch('/api/auth/users/update', { method: 'POST', body: formData });
+                if (!response.ok) {
+                    const data = await response.json().catch(() => ({}));
+                    throw new Error(data.detail || t('usersUpdateError'));
+                }
+                showToast(t('usersUpdated'));
+                loadUsersSettings();
+            } catch (error) {
+                console.error(error);
+                appAlert(error.message || t('usersUpdateError'), '', 'danger');
+            }
+        });
+    });
 
     container.querySelectorAll('.user-item-role-select').forEach(select => {
         select.addEventListener('change', async () => {
@@ -22954,11 +25331,14 @@ function renderUsersList(users) {
                 formData.append('user_id', select.dataset.id);
                 formData.append('role', select.value);
                 const response = await fetch('/api/auth/users/update', { method: 'POST', body: formData });
-                if (!response.ok) throw new Error();
+                if (!response.ok) {
+                    const data = await response.json().catch(() => ({}));
+                    throw new Error(data.detail || t('usersUpdateError'));
+                }
                 showToast(t('usersUpdated'));
             } catch (error) {
                 console.error(error);
-                appAlert(t('usersUpdateError'), '', 'danger');
+                appAlert(error.message || t('usersUpdateError'), '', 'danger');
                 loadUsersSettings();
             }
         });
@@ -24255,7 +26635,7 @@ function aiEditProvider(provider) {
     if (title) title.textContent = `${t('aiEditing')}: ${provider.name || provider.base_url}`;
     const cancel = document.getElementById('ai-cancel-btn');
     if (cancel) cancel.hidden = false;
-    document.getElementById('ai-settings-fields')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    revealInSettings('ai-settings-fields', { behavior: 'smooth', block: 'nearest' });
 }
 
 function aiResetProviderForm() {
@@ -25005,6 +27385,8 @@ document.getElementById('ai-history-clear-btn')?.addEventListener('click', async
 document.getElementById('ai-refresh-btn')?.addEventListener('click', loadAiSection);
 document.getElementById('ai-goto-settings-btn')?.addEventListener('click', () => switchSection('settings'));
 document.getElementById('ai-save-btn')?.addEventListener('click', saveAiSettings);
+// Las opciones avanzadas viven en su propia ficha pero se guardan junto con la conexión.
+document.getElementById('ai-save-advanced-btn')?.addEventListener('click', saveAiSettings);
 document.getElementById('ai-provider-add-btn')?.addEventListener('click', aiResetProviderForm);
 document.getElementById('ai-suggestions-save-btn')?.addEventListener('click', async () => {
     const aviso = document.getElementById('ai-suggestions-result');

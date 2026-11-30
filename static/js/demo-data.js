@@ -40,6 +40,14 @@
     localStorage.setItem('printersViewMode', 'grid');
     localStorage.setItem('showOfflineMachines', 'true');
 
+    // Sin pantalla de carga: en el demo no hay nada que esperar y quien llega
+    // por primera vez debe ver el panel de inmediato.
+    localStorage.setItem('nopalBootScreen', 'off');
+
+    // La barra de escenas y acciones rápidas arranca plegada: desplegada
+    // tapa la parte baja de las fichas. Se abre con su flecha.
+    localStorage.setItem('dashboardDockCollapsed', 'true');
+
     // El recorrido guiado arranca apagado: quien visita el demo viene a mirar, y el cuadro del recorrido
     // le tapa la pantalla en cada sección. Se puede volver a encender en Configuración → General
     // ("Recorrido guiado"). Como lo demás, se fija en cada carga.
@@ -90,8 +98,8 @@
         // Los carretes los resuelve el plugin de Spoolman por puerto. El
         // color va en hex porque la ficha pinta el carrete de ese color.
         carretes: {
-            7211: { label: 'PETG Verde Cactus', color_hex: '3E8E5A', diameter: 1.75, remaining_weight: 643 },
-            7213: { label: 'ABS Naranja', color_hex: 'D9622B', diameter: 1.75, remaining_weight: 254 },
+            7211: { spool_id: 1, label: 'PETG Verde Cactus', color_hex: '3E8E5A', diameter: 1.75, remaining_weight: 643 },
+            7213: { spool_id: 3, label: 'ABS Naranja', color_hex: 'D9622B', diameter: 1.75, remaining_weight: 254 },
         },
     };
 
@@ -148,6 +156,7 @@
             },
             job: imp.job
                 ? {
+                    state: imp.state,
                     filename: imp.job.filename,
                     progress: Math.round(imp.job.progress * 10) / 10,
                     estimated_remaining: imp.job.estimated_remaining,
@@ -188,14 +197,17 @@
         id: i + 1,
         remaining_weight: s[4],
         initial_weight: s[5],
+        used_weight: s[5] - s[4],
         reserved_weight: 0,
         location: s[6],
-        price: 22.5,
+        price: 420,
         lot_nr: `L-2026-${100 + i}`,
         comment: '',
         filament: {
             name: s[0], material: s[1], vendor: { name: s[2] },
-            color_hex: s[3], weight: s[5], price: 22.5,
+            color_hex: s[3], weight: s[5], price: 420,
+            settings_extruder_temp: { PLA: 210, PETG: 240, ABS: 250, TPU: 225 }[s[1]],
+            settings_bed_temp: { PLA: 60, PETG: 80, ABS: 100, TPU: 50 }[s[1]],
         },
     }));
 
@@ -1116,7 +1128,9 @@
             extension: ext,
             modified: Math.floor((Date.now() - dias * DIAS) / 1000),
             material: ['PETG', 'ABS', 'PLA'][i % 3],
-            file_url: '#',
+            // La vista 3D de la biblioteca necesita un archivo que abrir:
+            // todos comparten la pieza de ejemplo de su tipo.
+            file_url: new URL(`static/demo/pieza.${ext}`, document.baseURI).href,
             estimated_time_minutes: 45 + i * 37,
         }));
     }
@@ -1177,42 +1191,198 @@
         costs: { material: total * 0.42, machine: total * 0.38, energy: total * 0.06, margin: total * 0.14, total },
     }));
 
-    // G-code de ejemplo para que el editor no abra en blanco: cabecera de
-    // slicer y unas capas reales, que es lo que hace que las herramientas de
-    // análisis de la sección tengan algo que analizar.
+    // G-code de ejemplo para que el editor no abra en blanco. Es un trabajo
+    // de láser a propósito: el visor 2D dibuja los cortes (M3/M4 con S), así
+    // que con un archivo de impresión 3D se veía prácticamente vacío. Un
+    // llavero con un nopal: grabado y después el corte del contorno.
+    const trazo = (puntos, potencia, avance) => [
+        `G0 X${puntos[0][0].toFixed(2)} Y${puntos[0][1].toFixed(2)}`,
+        ...puntos.slice(1).map((p, i) =>
+            `G1 X${p[0].toFixed(2)} Y${p[1].toFixed(2)}${i ? '' : ` S${potencia} F${avance}`}`),
+    ];
+    const ovalo = (cx, cy, rx, ry, giro) => Array.from({ length: 37 }, (_, i) => {
+        const a = (i / 36) * Math.PI * 2, g = giro * Math.PI / 180;
+        const x = Math.cos(a) * rx, y = Math.sin(a) * ry;
+        return [cx + x * Math.cos(g) - y * Math.sin(g), cy + x * Math.sin(g) + y * Math.cos(g)];
+    });
     const GCODE_EJEMPLO = [
         '; generado por NOPAL Live Demo',
-        '; archivo: soporte_camara_v3.gcode',
-        '; capa_altura = 0.2',
-        '; relleno = 20%',
-        '; material = PETG',
+        '; archivo: llavero_logo.nc',
+        '; material = MDF 3 mm',
+        'G21               ; milimetros',
+        'G90               ; coordenadas absolutas',
+        'M4 S0             ; laser en modo dinamico',
         '',
-        'M190 S60          ; espera a que la cama llegue a 60 C',
-        'M104 S210         ; calienta la boquilla sin esperar',
-        'G28               ; home de todos los ejes',
-        'G29               ; nivelado de cama',
-        'M109 S210         ; ahora si, espera la boquilla',
-        'G92 E0',
-        'G1 Z0.200 F1200',
+        '; ---- grabado ----',
+        ...trazo(ovalo(60, 42, 13, 19, 0), 350, 1800),
+        ...trazo(ovalo(42, 63, 8, 13, 38), 350, 1800),
+        ...trazo(ovalo(78, 68, 8, 13, -34), 350, 1800),
+        ...trazo(ovalo(63, 70, 6, 10, -6), 350, 1800),
+        ...trazo([[40, 23], [80, 23]], 350, 1800),
+        ...[36, 44, 52].flatMap(y => trazo([[55, y], [57, y + 3]], 350, 1800)
+            .concat(trazo([[66, y + 2], [64, y + 5]], 350, 1800))),
         '',
-        '; ---- capa 1 ----',
-        'G1 X20.000 Y20.000 F3000',
-        'G1 X180.000 Y20.000 E12.4521 F1200',
-        'G1 X180.000 Y180.000 E24.9042',
-        'G1 X20.000 Y180.000 E37.3563',
-        'G1 X20.000 Y20.000 E49.8084',
+        '; ---- corte ----',
+        ...trazo(ovalo(60, 96, 4, 4, 0), 900, 600),
+        ...trazo(ovalo(60, 60, 42, 48, 0), 900, 600),
         '',
-        '; ---- capa 2 ----',
-        'G1 Z0.400 F1200',
-        'G1 X22.000 Y22.000 F3000',
-        'G1 X178.000 Y22.000 E61.9432 F1200',
-        'G1 X178.000 Y178.000 E74.0780',
-        '',
-        'M104 S0           ; apaga la boquilla',
-        'M140 S0           ; apaga la cama',
-        'G28 X0            ; aparta el cabezal',
-        'M84               ; libera los motores',
+        'M5                ; laser apagado',
+        'G0 X0 Y0',
     ].join('\n');
+
+    // ── Consola por máquina, macros y plantillas ─────────────────────
+    // La consola de NOPAL pregunta por una máquina distinta cada vez
+    // (?port= Klipper, ?device= Marlin, ?host= láser o CNC), así que cada
+    // una tiene su propio registro: un diálogo GRBL en el láser y no el de
+    // una impresora. Todo vive en memoria; recargar lo restaura.
+    const lineas = pares => pares.map(([tipo, texto], i) => ({
+        time: Math.floor(Date.now() / 1000) - (pares.length - i) * 29,
+        type: tipo, message: texto,
+    }));
+
+    const REGISTROS = {
+        '192.0.2.41': lineas([
+            ['response', "Grbl 1.1f ['$' for help]"],
+            ['command', '$I'], ['response', '[VER:1.1f.20170801:]'], ['response', 'ok'],
+            ['command', '$32=1'], ['response', 'ok'],
+            ['command', 'G0 X0 Y0'], ['response', 'ok'],
+            ['response', '<Run|MPos:42.500,18.250,0.000|FS:1400,780>'],
+        ]),
+        '192.0.2.42': lineas([
+            ['response', "Grbl 1.1h ['$' for help]"],
+            ['command', '$X'], ['response', '[MSG:Caution: Unlocked]'], ['response', 'ok'],
+            ['command', '$H'], ['response', 'ok'],
+            ['response', '<Idle|MPos:0.000,0.000,0.000|FS:0,0>'],
+        ]),
+    };
+
+    const registroDe = clave => REGISTROS[clave] || (REGISTROS[clave] = CONSOLA.slice());
+
+    const HISTORIAL_CONSOLA = {
+        printer: ['M105', 'GET_POSITION', 'QUERY_PROBE', 'M115', 'STATUS'],
+        grbl: ['?', '$$', 'G0 X0 Y0', '$H', '$I'],
+    };
+
+    const claveConsola = q => q.get('host') || q.get('device') || q.get('port') || 'sistema';
+
+    function anotar(clave, comandos) {
+        const ahora = Math.floor(Date.now() / 1000);
+        const log = registroDe(clave);
+        comandos.forEach(c => log.push(
+            { time: ahora, type: 'command', message: c },
+            { time: ahora, type: 'response', message: 'ok' },
+        ));
+        log.splice(0, Math.max(0, log.length - 100));
+    }
+
+    const MACROS_PROPIAS = [
+        { id: 'demo-macro-1', name: 'Calentar PETG', description: 'Cama 80 y boquilla 240', icon: 'flame',
+          commands: ['M140 S80', 'M104 S240'], scopes: ['printer'] },
+        { id: 'demo-macro-2', name: 'Aparcar cabezal', description: 'Home y sube 50 mm', icon: 'home',
+          commands: ['G28', 'G1 Z50 F600'], scopes: ['printer'] },
+        { id: 'demo-macro-3', name: 'Ir a origen', description: 'Home y vuelve a X0 Y0', icon: 'home',
+          commands: ['$H', 'G0 X0 Y0'], scopes: ['laser', 'cnc'] },
+        { id: 'demo-macro-4', name: 'Apagar herramienta', description: 'Láser o husillo fuera', icon: 'power',
+          commands: ['M5', 'M9'], scopes: ['laser', 'cnc'] },
+    ];
+
+    const REGISTRO_SISTEMA = [
+        ['INFO', 'core', 'NOPAL iniciado en modo demostración'],
+        ['INFO', 'klipper', 'Moonraker encontrado en puerto 7211'],
+        ['INFO', 'klipper', 'Moonraker encontrado en puerto 7213'],
+        ['INFO', 'laser', 'Sculpfun S30 conectado (GRBL 1.1f)'],
+        ['INFO', 'cnc', 'CNC 3018 Pro conectado (GRBL 1.1h)'],
+        ['INFO', 'plugins', 'Plugins cargados'],
+        ['WARNING', 'spoolman', 'Carrete ABS Naranja por debajo de 300 g'],
+        ['INFO', 'jobs', 'Impresión iniciada: soporte_camara_v3.gcode'],
+        ['WARNING', 'jobs', 'Ender 3 V2: impresión pausada por el operador'],
+    ].map(([level, component, message], i, todas) => {
+        const d = new Date(Date.now() - (todas.length - i) * 97000);
+        const dos = n => String(n).padStart(2, '0');
+        return {
+            time: `${d.getFullYear()}-${dos(d.getMonth() + 1)}-${dos(d.getDate())} `
+                + `${dos(d.getHours())}:${dos(d.getMinutes())}:${dos(d.getSeconds())}`,
+            level, component, message, source: component, detail: '',
+        };
+    });
+
+    const parametro = (key, label, def, min, max, unit) =>
+        ({ key, label, type: 'number', default: def, min, max, unit });
+
+    const PLANTILLAS = [
+        { id: 'builtin-print-petg', name: 'Impresión PETG', subtitle: 'Calienta y hace home · 240/80', icon: 'flame',
+          commands: ['M140 S{{bed}}', 'M104 S{{hotend}}', 'G28'], scopes: ['printer'],
+          params: [parametro('hotend', 'Extrusor', 240, 150, 300, '°C'), parametro('bed', 'Cama', 80, 0, 120, '°C')] },
+        { id: 'builtin-print-pla', name: 'Impresión PLA', subtitle: 'Calienta y hace home · 210/60', icon: 'flame',
+          commands: ['M140 S{{bed}}', 'M104 S{{hotend}}', 'G28'], scopes: ['printer'],
+          params: [parametro('hotend', 'Extrusor', 210, 150, 300, '°C'), parametro('bed', 'Cama', 60, 0, 120, '°C')] },
+        { id: 'builtin-maintenance', name: 'Mantenimiento', subtitle: 'Sube el cabezal para limpieza', icon: 'wrench',
+          commands: ['G28', 'G90', 'G1 Z{{lift}} F600'], scopes: ['printer'],
+          params: [parametro('lift', 'Altura Z', 100, 10, 300, 'mm')] },
+    ].map(t => Object.assign(t, { builtin: true }));
+
+    const deAmbito = (lista, ambito) => lista.filter(x => !ambito || x.scopes.includes(ambito));
+
+    // Rutas de consola: devuelve null si la petición no es de consola.
+    function consola(camino, url, metodo, init) {
+        const q = new URLSearchParams(url.split('?')[1] || '');
+        const cuerpo = () => {
+            const b = init && init.body;
+            if (b instanceof FormData) return Object.fromEntries(b.entries());
+            try { return JSON.parse(b || '{}'); } catch (_) { return {}; }
+        };
+        const destino = c => String(c.host || c.device || c.port || 'sistema');
+
+        if (metodo === 'GET') {
+            // "Sistema NOPAL" es la pestaña que abre por defecto y lee el
+            // registro con cursor: la primera vez se manda todo y después
+            // nada, o las mismas líneas se repetirían en cada sondeo.
+            if (camino === '/api/logs') {
+                return json({
+                    entries: q.get('after') ? [] : REGISTRO_SISTEMA,
+                    cursor: { file_id: 'demo', offset: 1 }, reset: false, gap: false,
+                });
+            }
+            if (camino === '/api/console/messages') return json({ messages: registroDe(claveConsola(q)) });
+            if (camino === '/api/console/history') {
+                return json({ history: HISTORIAL_CONSOLA[q.get('host') ? 'grbl' : 'printer'] });
+            }
+            if (camino === '/api/console/macros') return json({ macros: deAmbito(MACROS_PROPIAS, q.get('scope')) });
+            if (camino === '/api/console/templates') return json({ templates: deAmbito(PLANTILLAS, q.get('scope')) });
+            if (camino === '/api/console/log/export') {
+                return new Response(registroDe(claveConsola(q)).map(m => m.message).join('\n'),
+                    { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+            }
+            return null;
+        }
+        if (metodo !== 'POST') return null;
+
+        // Enviar un comando o ejecutar una macro solo escribe en el registro
+        // de esta pestaña: no hay ninguna máquina al otro lado.
+        if (camino === '/api/console/command') {
+            const c = cuerpo();
+            anotar(destino(c), [String(c.command || '').slice(0, 200)]);
+            return json({ success: true });
+        }
+        if (camino === '/api/macros/run') {
+            const c = cuerpo();
+            anotar(destino(c), [String(c.macro || '')]);
+            return json({ success: true });
+        }
+        const m = camino.match(/^\/api\/console\/(macros|templates)\/([^/]+)\/run$/);
+        if (m) {
+            const lista = m[1] === 'macros' ? MACROS_PROPIAS : PLANTILLAS;
+            const item = lista.find(x => x.id === m[2]);
+            if (!item) return null;
+            const c = cuerpo();
+            const valores = c.params || {};
+            const comandos = item.commands.map(l => l.replace(/\{\{(\w+)\}\}/g,
+                (_, k) => String(Number(valores[k]) || 0)));
+            anotar(destino(c), comandos);
+            return json({ success: true, sent: comandos.length, commands: comandos });
+        }
+        return null;
+    }
 
     // ── Rutas ─────────────────────────────────────────────────────────
     const rutas = {
@@ -1224,7 +1394,7 @@
         '/api/spoolman/printers/active-spools': () => ({ links: taller.carretes }),
         '/api/cameras': () => ({ cameras: camaras }),
 
-        '/api/models': () => biblioteca('model').files,
+        '/api/models': () => biblioteca('model').files.concat(biblioteca('gcode').files),
         '/api/storage': () => ({ used: 18 * 1024 ** 3, free: 92 * 1024 ** 3, total: 110 * 1024 ** 3 }),
         '/api/folders': () => ({ folders: biblioteca('model').folders }),
         '/api/files': () => ({ files: biblioteca('gcode').files }),
@@ -1237,7 +1407,7 @@
         '/api/ai/enabled': () => ({ enabled: true, providers: [] }),
         '/api/ai/providers': () => ({
             enabled: true,
-            providers: [{ id: 'demo', name: 'NOPAL Demo', model: T('modelo'), active: true, has_key: true }],
+            providers: [{ id: 'demo', name: 'NOPAL Demo', model: T('modelo'), base_url: 'local', active: true, has_key: true }],
         }),
         '/api/ai/presets': () => ({ presets: [] }),
         '/api/ai/suggestions': () => ({
@@ -1273,16 +1443,20 @@
                 cnc: { online: 1, total: 1 },
                 camera: { online: camaras.length, total: camaras.length },
             },
-            jobs: taller.impresoras.filter(i => i.job).map(i => ({
-                name: i.name, filename: i.job.filename, machine_type: 'printer',
-                state: i.state, progress: Math.round(i.job.progress),
-                time_remaining_s: i.job.estimated_remaining,
-                current_layer: i.job.current_layer, total_layer: i.job.total_layer,
-            })).concat([{
-                name: 'Sculpfun S30', filename: 'llavero_logo.nc', machine_type: 'laser',
-                state: 'printing', progress: Math.round(laser.progress),
-                time_remaining_s: 8 * 60, current_layer: null, total_layer: null,
-            }]),
+            jobs: (() => {
+                const activos = taller.impresoras.filter(i => i.job).map(i => ({
+                    machine_type: 'printer', device_type: 'klipper', device_id: i.name,
+                    name: i.name, filename: i.job.filename,
+                    state: i.state, progress: Math.round(i.job.progress),
+                    time_remaining_s: i.job.estimated_remaining,
+                    current_layer: i.job.current_layer, total_layer: i.job.total_layer,
+                })).concat([{
+                    machine_type: 'laser', name: 'Sculpfun S30', filename: 'llavero_logo.nc',
+                    state: 'printing', progress: Math.round(laser.progress),
+                    time_remaining_s: 8 * 60, current_layer: null, total_layer: null,
+                }]);
+                return { total_active: activos.length, active: activos };
+            })(),
             alerts: { error: 0, warning: 2, info: 3 },
             ambient: 27,
             power: { active_watts: 312 },
@@ -1302,7 +1476,6 @@
         }] }),
         '/api/laser/host': () => ({ host: '192.0.2.41' }),
 
-        '/api/console/messages': () => ({ messages: CONSOLA }),
         '/api/macros': () => ({ macros: [
             { name: 'START_PRINT', description: 'Precalienta, hace home y purga' },
             { name: 'END_PRINT', description: 'Retrae, aparta el cabezal y enfría' },
@@ -1321,11 +1494,32 @@
         // Spoolman: el inventario completo del taller de mentira. Los
         // colores son los mismos hex que ya usan las fichas del panel, así
         // el carrete que se ve en la impresora y el de la lista coinciden.
-        '/api/spoolman/config': () => ({ configured: true, url: 'http://demo.local:7912', connected: true }),
+        '/api/spoolman/config': () => ({
+            configured: true, connected: true, host: 'demo.local', port: 7912,
+            low_stock_threshold_g: 300, info: { version: '0.27.0' },
+        }),
+        '/api/spoolman/locations': () => ({
+            locations: [...new Set(INVENTARIO.map(x => x.location))].sort(),
+        }),
+        // Huella fija: el inventario simulado no cambia por fuera, así el
+        // panel no se repinta solo mientras el visitante lo está mirando.
+        '/api/spoolman/changes': () => ({ token: 'demo', spools: INVENTARIO.length }),
         '/api/spoolman/spools': () => ({ spools: INVENTARIO }),
-        '/api/spoolman/summary': () => ({ total_spools: INVENTARIO.length, total_weight: 3821 }),
+        '/api/spoolman/summary': () => {
+            const gramos = INVENTARIO.reduce((t, x) => t + x.remaining_weight, 0);
+            return {
+                active_spools: INVENTARIO.length,
+                available_kg: Math.round(gramos / 10) / 100,
+                low_stock_count: INVENTARIO.filter(x => x.remaining_weight < 300).length,
+                reserved_kg: 0,
+                consumption_month_kg: 3.22,
+                inventory_value: Math.round(INVENTARIO.reduce(
+                    (t, x) => t + x.price * Math.min(x.remaining_weight / x.initial_weight, 1), 0)),
+                currency: 'MXN',
+            };
+        },
         '/api/spoolman/alerts': () => ({ alerts: [
-            { level: 'warning', message: 'ABS Naranja por debajo de 300 g', spool_id: 3 },
+            { severity: 'warning', message: 'ABS • ABS Naranja por debajo de 300 g (254 g restantes)' },
         ] }),
         '/api/spoolman/consumption/monthly': () => ({ by_material: { PLA: 1840, PETG: 970, ABS: 412 } }),
         '/api/spoolman/reservations': () => ({ reservations: [] }),
@@ -1429,6 +1623,7 @@
     const ESCRITURA_OK = [
         /\/api\/printers\/\d+\/(pause|resume|cancel)$/,
         /^\/api\/accessories\/arduino\/boards$/,
+        /^\/api\/accessories\/machine-led\/state$/,
         /^\/api\/ai\/ask$/,
         /^\/api\/ai\/conversations/,
         /^\/api\/ai\/tools\//,
@@ -1553,6 +1748,32 @@
         }
 
         if (camino === '/api/plugins' && metodo === 'GET') return json(await catalogoDePlugins());
+
+        const deConsola = consola(camino, url, metodo, init);
+        if (deConsola) return deConsola;
+
+        // Ventana de un trabajo (barra lateral): el core busca el archivo
+        // por nombre para dibujarlo. No hay biblioteca real, así que todas
+        // las impresiones muestran la misma pieza de ejemplo. La URL va
+        // absoluta porque el visor la pide desde un worker.
+        if (camino === '/api/jobs/file-source') {
+            const nombre = new URLSearchParams(url.split('?')[1] || '').get('name') || 'pieza.gcode';
+            return json({ section: 'gcode', path: nombre,
+                          url: new URL('static/demo/pieza.gcode', document.baseURI).href });
+        }
+        if (camino === '/api/printers/files-index') return json({ files: {} });
+
+        // Vista 2D compartida: medidas del trazo para colocar la miniatura
+        // en el área de trabajo, y avance del render (siempre terminado).
+        if (camino === '/api/gcode/render-meta') {
+            return json({ width_px: 800, height_px: 800, width_mm: 120, height_mm: 120,
+                          bounds: { minX: 20, minY: 20, maxX: 140, maxY: 140 } });
+        }
+        if (camino === '/api/gcode/render-progress') return json({ status: 'done', percent: 100 });
+
+        // El disparo de prueba del láser: aquí no hay láser que encender.
+        if (camino === '/api/laser/fire' && metodo === 'POST') return json({ success: true, duration_s: 3 });
+        if (camino === '/api/laser/fire/stop' && metodo === 'POST') return json({ success: true });
 
         // Las dos bibliotecas comparten endpoint y se distinguen por `type`.
         if (camino === '/api/browse') {
@@ -1695,11 +1916,21 @@
         // taller y es lo primero que conviene que se vea. Se insiste con un
         // intervalo corto porque el arranque del core lo cierra más de una
         // vez mientras termina de pintar.
-        const abrirPanel = setInterval(() => window.setPanelHeroCollapsed?.(false), 200);
-        setTimeout(() => {
-            clearInterval(abrirPanel);
-            window.setPanelHeroCollapsed?.(true);
-        }, 3000);
+        // Los tres segundos cuentan desde que se cierra la pantalla de carga
+        // de NOPAL: si empezaran al cargar la página, pasarían tapados. Con la
+        // pantalla desactivada en Ajustes no hay nada que esperar.
+        const lucirPanel = () => {
+            const abrirPanel = setInterval(() => window.setPanelHeroCollapsed?.(false), 200);
+            setTimeout(() => {
+                clearInterval(abrirPanel);
+                window.setPanelHeroCollapsed?.(true);
+            }, 3000);
+        };
+        if (document.body.classList.contains('boot-active')) {
+            window.addEventListener('nopal:boot-done', lucirPanel, { once: true });
+        } else {
+            lucirPanel();
+        }
 
         // El editor de G-code trabaja contra un textarea local, sin backend:
         // basta con dejarle un archivo cargado para que las herramientas de
@@ -1710,7 +1941,7 @@
             editor.value = GCODE_EJEMPLO;
             editor.dispatchEvent(new Event('input', { bubbles: true }));
             const nombre = document.getElementById('gcode-editor-filename');
-            if (nombre) nombre.textContent = 'soporte_camara_v3.gcode';
+            if (nombre) nombre.textContent = 'llavero_logo.nc';
         }
 
         const contenido = document.querySelector('.content');
