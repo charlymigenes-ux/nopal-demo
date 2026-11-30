@@ -16,7 +16,7 @@ Two 3D printers, a laser and a CNC that update by themselves, spools losing gram
 
 Bug in the dashboard? It belongs in [charlymigenes-ux/nopal](https://github.com/charlymigenes-ux/nopal).
 
-Built from core commit **`a5853dc`** (v1.2.0-alpha.1, 2026-10-17).
+Built from core commit **`69ffbe1`** (v1.2.0-alpha.1, 2026-11-30).
 
 ## How it works
 
@@ -32,7 +32,7 @@ Machines, spools, cameras, jobs, library files, workshop sensors, the ESP32 boar
 
 ### What is blocked
 
-Every write that isn't part of the tour returns `403`: no saving settings, installing plugins, restarting services or entering API keys. The AI never contacts an external provider, so there is no key to burn.
+Every write that isn't part of the tour returns `403`: no saving settings, installing plugins, restarting services or entering API keys. The AI never contacts an external provider, so there is no key to burn. Console commands, macros, templates and the laser test fire do respond, but only inside the browser tab.
 
 ## Rebuilding it
 

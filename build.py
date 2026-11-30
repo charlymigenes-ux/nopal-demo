@@ -122,8 +122,11 @@ def build_index(core: Path, version: str) -> None:
     html = relative_html(read(core / "backend" / "templates" / "index.html"))
     html = re.sub(r"<title>[^<]*</title>", "<title>NOPAL — Live Demo</title>", html, count=1)
     tag = f'<script src="static/js/demo-data.js?v={version}"></script>'
-    # Antes de app.js, que captura window.fetch en su arranque.
-    new, n = re.subn(r'(\s*)(<script src="static/js/app\.js[^"]*"></script>)', rf"\1{tag}\1\2", html, count=1)
+    # Antes de app.js, que captura window.fetch en su arranque, y antes de
+    # boot-screen.js si existe: la pantalla de carga decide si se muestra en el
+    # momento en que se ejecuta, y demo-data.js la apaga.
+    first = "boot-screen" if "static/js/boot-screen.js" in html else "app"
+    new, n = re.subn(rf'(\s*)(<script src="static/js/{first}\.js[^"]*"></script>)', rf"\1{tag}\1\2", html, count=1)
     if n != 1:
         sys.exit('No se encontró <script src="static/js/app.js…"> en index.html del core')
     write(ROOT / "index.html", new)
