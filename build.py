@@ -220,6 +220,9 @@ def build_catalog(core: Path) -> None:
     write(ROOT / "plugin_catalog.json", relative_html(read(core / "backend" / "plugin_catalog.json")))
 
 
+PLUGIN_ABSOLUTE = re.compile(r"""(["'`])/((?:static|plugins-static)/)""")
+
+
 def build_plugins(plugins_dir: Path) -> None:
     for pid, repo in PLUGINS.items():
         src = plugins_dir / repo
@@ -232,7 +235,10 @@ def build_plugins(plugins_dir: Path) -> None:
         for f in (dest / "frontend").rglob("*"):
             if f.is_file() and f.suffix in (".js", ".css", ".html") and "vendor" not in f.parts:
                 text = f.read_bytes().decode("utf-8")
-                fixed = to_webp_refs(text)
+                # Rutas absolutas dentro de los plugins ("/plugins-static/…",
+                # "/static/…"): el sitio vive en una subcarpeta y ahí apuntan
+                # fuera de él. En local, servido desde la raíz, no se nota.
+                fixed = to_webp_refs(PLUGIN_ABSOLUTE.sub(r"\1\2", text))
                 if fixed != text:
                     f.write_bytes(fixed.encode("utf-8"))
         if pid == "font-library":

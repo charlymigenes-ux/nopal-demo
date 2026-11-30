@@ -1587,11 +1587,11 @@ const I18N = {
     }
 
     const BOARD_CATALOG = [
-        { id: 'esp32_devkit', label: tr('boardEsp32Label'), chipLabel: 'ESP32-WROOM-32', pins: buildEsp32Pins(), firmwareVerified: true, image: '/plugins-static/arduino-accessories/frontend/assets/esp32-devkit-v1-nodemcu.png' },
+        { id: 'esp32_devkit', label: tr('boardEsp32Label'), chipLabel: 'ESP32-WROOM-32', pins: buildEsp32Pins(), firmwareVerified: true, image: 'plugins-static/arduino-accessories/frontend/assets/esp32-devkit-v1-nodemcu.png' },
         { id: 'esp8266_generic', label: tr('boardEsp8266Label'), chipLabel: 'ESP8266EX', pins: buildEsp8266Pins(false), firmwareVerified: true },
         { id: 'nodemcu_v3', label: tr('boardNodemcuLabel'), chipLabel: 'ESP8266EX (NodeMCU)', pins: buildEsp8266Pins(true), firmwareVerified: true },
         { id: 'wemos_d1_mini', label: tr('boardWemosLabel'), chipLabel: 'ESP8266EX (D1 mini)', pins: buildEsp8266Pins(true), firmwareVerified: true },
-        { id: 'tcall_v13', label: tr('boardTcallLabel'), chipLabel: 'ESP32-WROVER-B + SIM800L + IP5306', pins: buildTCallPins(), firmwareVerified: true, image: '/plugins-static/arduino-accessories/frontend/assets/tcall-v13.png', note: tr('boardTcallNote') },
+        { id: 'tcall_v13', label: tr('boardTcallLabel'), chipLabel: 'ESP32-WROVER-B + SIM800L + IP5306', pins: buildTCallPins(), firmwareVerified: true, image: 'plugins-static/arduino-accessories/frontend/assets/tcall-v13.png', note: tr('boardTcallNote') },
     ];
     // Nota: nodemcu_v3 y wemos_d1_mini muestran los mismos GPIO que
     // esp8266_generic con etiqueta Dn en vez de GPIOn -- no hay un mapeo
@@ -2968,8 +2968,8 @@ const I18N = {
                     <div class="wsa-panel-backdrop" data-wsa-close-manageboards></div>
                     <div class="wsa-panel-dialog wsa-manageboards-dialog">
                         <button type="button" class="wsa-manageboards-close" data-wsa-close-manageboards>×</button>
-                        <img class="wsa-manageboards-cactus wsa-manageboards-cactus-left" src="/static/img/cactus1.webp" alt="">
-                        <img class="wsa-manageboards-cactus wsa-manageboards-cactus-right" src="/static/img/cactus2.webp" alt="">
+                        <img class="wsa-manageboards-cactus wsa-manageboards-cactus-left" src="static/img/cactus1.webp" alt="">
+                        <img class="wsa-manageboards-cactus wsa-manageboards-cactus-right" src="static/img/cactus2.webp" alt="">
                         <div class="wsa-manageboards-header">
                             <div class="wsa-manageboards-hexagon">${icon(ICON_LAYOUT, 24)}</div>
                             <div class="wsa-manageboards-title-row">
