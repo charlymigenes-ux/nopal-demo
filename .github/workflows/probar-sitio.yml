@@ -1,0 +1,33 @@
+name: Probar el sitio
+
+# Cada PR se prueba tal como quedaría publicado, por ejemplo al agregar datos simulados a mano.
+# (Los PRs que abre el flujo "Actualizar el demo" ya llegan probados: GitHub no dispara otros
+# flujos con lo que sube un flujo.)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Instalar el navegador de pruebas
+        run: |
+          pip install -r tools/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Probar el sitio dentro de /nopal-demo/
+        run: python tools/probar_sitio.py

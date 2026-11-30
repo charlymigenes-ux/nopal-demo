@@ -1,0 +1,75 @@
+name: Actualizar el demo
+
+# Reconstruye el demo con lo último de NOPAL y sus plugins y, si algo cambió, abre un PR.
+# Nunca une el PR ni publica: GitHub Pages solo cambia cuando una persona lo une a main.
+
+on:
+  schedule:
+    - cron: '23 15 * * 1' # lunes 15:23 UTC (9:23 en la Ciudad de México)
+  workflow_dispatch:
+  # Ensayo al cambiar las herramientas: reconstruye y prueba, pero no propone nada.
+  pull_request:
+    paths:
+      - '.github/workflows/actualizar-demo.yml'
+      - 'tools/**'
+      - 'build.py'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: actualizar-demo-${{ github.event.pull_request.number || 'main' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # El demo va en su propia carpeta para que las fuentes descargadas no acaben en el PR.
+      - uses: actions/checkout@v7
+        with:
+          path: demo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Instalar Pillow y el navegador de pruebas
+        run: |
+          pip install -r demo/tools/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Descargar NOPAL y los plugins
+        run: python demo/tools/descargar_fuentes.py fuentes
+
+      - name: Reconstruir el demo
+        working-directory: demo
+        run: python build.py --core ../fuentes/nopal --plugins ../fuentes
+
+      # Si falla, se sigue: el PR se abre como borrador, con los errores a la vista.
+      - name: Probar el sitio dentro de /nopal-demo/
+        id: prueba
+        continue-on-error: true
+        working-directory: demo
+        run: python tools/probar_sitio.py --base HEAD --informe "$RUNNER_TEMP/informe.json"
+
+      - name: Proponer los cambios en un PR
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        working-directory: demo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          python tools/proponer_cambios.py --fuentes ../fuentes --informe "$RUNNER_TEMP/informe.json"
+
+      - name: Marcar en rojo si la prueba falló
+        if: steps.prueba.outcome == 'failure'
+        run: |
+          echo "::error::La prueba en el navegador falló. Mira el paso «Probar el sitio»."
+          exit 1

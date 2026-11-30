@@ -5,3 +5,6 @@
 # Archivos sueltos de trabajo
 _muestra.png
 *.bak
+
+# Python
+__pycache__/

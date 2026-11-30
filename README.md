@@ -69,11 +69,29 @@ If the core changes one of the lines the script patches, it stops with a message
 
 `demo-data.js` answers every `/api/…` call the dashboard makes, so a new core feature that calls a new route needs a handler there. Anything unhandled gets an empty reply with the usual shape (the screens show "no data" instead of an error). To find what is missing, open each section with the browser's network tab and look for empty replies.
 
-Keep `demo-data.js`, `static/demo/`, `build.py`, `build-cache.json` and this README: they are the only things authored here.
+Keep `demo-data.js`, `static/demo/`, `build.py`, `build-cache.json`, `tools/`, `.github/` and this README: they are the only things authored here.
 
-### Planned
+## Automatic updates
 
-Rebuilding is still a manual step. The next one is a GitHub Actions workflow that checks out the core and the plugins, runs `build.py` and opens a pull request, on demand and once a week.
+The **Actualizar el demo** workflow runs every Monday, and on demand (Actions → Actualizar el demo → Run workflow). It downloads the core and every repository listed in `PLUGINS` in `build.py`, rebuilds, tests the result in a headless browser and, **only if the built site changed**, opens a pull request that also updates the "Built from core commit" line above. It never merges: the site changes when a person merges into `main`.
+
+- It always uses the `actualizacion/demo` branch, so pull requests don't pile up. It won't overwrite commits you add there, and a pull request you close unmerged is not reopened for the same build.
+- If the browser test fails, the pull request is opened as a draft with the errors listed, and the run turns red.
+- The pull request lists new `/api/…` routes that `demo-data.js` doesn't answer. It is a text search over the scripts, so a route assembled in an unusual way can be missed.
+- All repositories are read from `main`, except `nopal-plugin-spoolman` (`master`). The exceptions live in `tools/descargar_fuentes.py`.
+- GitHub pauses scheduled workflows in public repositories after 60 days without activity; re-enable it from the Actions tab.
+
+It needs one repository setting: **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. Without it the branch is pushed but the run fails with a link to open the pull request by hand.
+
+## Testing
+
+```bash
+pip install -r tools/requirements.txt
+python -m playwright install chromium   # or skip it and pass --canal msedge / --canal chrome
+python tools/probar_sitio.py
+```
+
+It serves the site **inside `/nopal-demo/`**, as GitHub Pages does (served from the root, a broken absolute path goes unnoticed), opens every section, and fails on missing files, requests outside the subfolder or to other servers (Google Fonts aside), JavaScript errors, or a section missing from the menu. It also runs on every pull request.
 
 ## Credits and licence
 
